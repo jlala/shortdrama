@@ -5,8 +5,11 @@ __pycache__/
 *.pyc
 runs/
 
-# 香虫虫剧本与项目资料只留本地
-scripts/xiangchongchong/
+# 本地作品的剧本、资产与制作资料
+/一笔水浒/
+/scripts/
+/assets/liaozhai/
+/docs/聊斋志异-图片风格母版.md
 docs/香虫虫-*
 
 # 核验中的项目记录、剧本提示词与下载素材只留本地；只提交通用能力证据
