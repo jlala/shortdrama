@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Single-shot workflow for the dreamina-canvas 1.0.2, kling-cli 0.2.3 and dreamina 1.4.21 command contracts.
+"""Single-shot workflow for dreamina-canvas 1.3.0, kling-cli 0.2.3 and dreamina 1.4.21.
 
 project.json selects the platform with "generator": "dreamina" (canvas, default), "kling" or "jimeng"
 (the 即梦 dreamina CLI).
@@ -193,11 +193,11 @@ def call_cli(directory, arguments):
     try:
         result = subprocess.run([cli_path(), "--format", "json", "--non-interactive"] + arguments,
             capture_output=True, text=True, env=environment, timeout=60)
-        # This release writes JSON failure envelopes to stderr.
+        # The CLI can write JSON failure envelopes to stderr.
         payload = json.loads(result.stdout.strip() or result.stderr.strip())
     except (subprocess.TimeoutExpired, ValueError) as exc:
         raise WorkflowError("CLI response unavailable; inspect the original IDs before retrying: " + type(exc).__name__)
-    if not isinstance(payload, dict) or payload.get("schemaVersion") != "1":
+    if not isinstance(payload, dict) or payload.get("schemaVersion") not in ("1", "2"):
         raise WorkflowError("Unrecognized CLI response schema")
     if result.returncode != 0 or payload.get("ok") is not True:
         error = payload.get("error") or {}
@@ -403,8 +403,10 @@ def quote_shot(directory, state, shot):
         raise WorkflowError("Canvas settings changed; review and save a new shot revision")
     data = call_cli(directory, ["node", "quote", "--project-id", record["project_id"],
                               "--node-id", record["node_id"]])
-    items = data.get("items", [])
-    if len(items) != 1 or items[0].get("nodeId") != record["node_id"] or items[0].get("error"):
+    items = data.get("items")
+    if (not isinstance(items, list) or len(items) != 1 or not isinstance(items[0], dict)
+            or items[0].get("nodeId") != record["node_id"] or items[0].get("error")
+            or data.get("confirmable") is False):
         raise WorkflowError("Node cannot be quoted")
     amount = credits(items[0].get("maxCredits"))
     if amount != credits(data.get("totalMaxCredits")) or amount != amount.to_integral_value():
@@ -435,8 +437,9 @@ def run_shot(directory, project, state, shot):
     try:
         data = call_cli(directory, ["node", "run", "--project-id", record["project_id"],
             "--node-id", record["node_id"], "--submit-id", record["submit_id"], "--credit-token", token])
-        items = data.get("items", [])
-        if (len(items) != 1 or items[0].get("nodeId") != record["node_id"]
+        items = data.get("items")
+        if (not isinstance(items, list) or len(items) != 1 or not isinstance(items[0], dict)
+                or items[0].get("nodeId") != record["node_id"]
                 or items[0].get("submitId") != record["submit_id"] or str(items[0].get("state", "")).lower() != "accepted"):
             raise WorkflowError("Submission acceptance is not confirmed; inspect original submit_id")
         record["phase"] = "submitted"
@@ -461,18 +464,21 @@ def resume_shot(directory, state, shot):
                                "--project-id", record["project_id"]])
     if data.get("operationRef") != record["submit_id"]:
         raise WorkflowError("Operation identity differs from the original submission")
-    resources = data.get("resources") or []
+    resources = data.get("resources")
     record["operation_state"] = data.get("state")
     record["submission_state"] = (data.get("submission") or {}).get("state")
     operation_state = str(data.get("state", "")).lower()
-    if operation_state != "succeeded" or len(resources) != 1 or str(resources[0].get("state", "")).lower() != "succeeded":
+    if (operation_state not in ("success", "succeeded") or not isinstance(resources, list)
+            or len(resources) != 1 or not isinstance(resources[0], dict)
+            or str(resources[0].get("state", "")).lower() not in ("success", "succeeded")):
         record["phase"] = "failed" if operation_state == "failed" else "needs_check" if operation_state not in ("running", "pending") else "submitted"
         write_state(directory, state)
         return record
     resource_id = public_uuid(resources[0].get("resourceId"), "resource_id")
     resource = call_cli(directory, ["resource", "get", resource_id, "--project-id", record["project_id"]])
+    # Resource lookup reports `success` in v1.3.0. Older responses may use `succeeded`.
     if (resource.get("resourceId") != resource_id or resource.get("type") != "video"
-            or str(resource.get("status", "")).lower() != "succeeded"):
+            or str(resource.get("status", "")).lower() not in ("success", "succeeded")):
         raise WorkflowError("Resource identity/type/success state could not be confirmed")
     record.update(phase="ready", resource_id=resource_id)
     write_state(directory, state)

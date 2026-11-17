@@ -195,6 +195,90 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(record["phase"], "needs_check")
         self.assertEqual(provider.call_count, 1)
 
+    def test_canvas_v2_refreshes_quote_submits_and_resumes_by_original_id(self):
+        shot, state, record = self.saved_run()
+        project = ["--project-id", record["project_id"]]
+        node = ["--node-id", record["node_id"]]
+        submit_id = "22222222-2222-4222-8222-222222222222"
+        resource_id = "33333333-3333-4333-8333-333333333333"
+        output = self.directory / "outputs" / workflow.shot_key(shot) / (resource_id + ".mp4")
+        settings = {"mode": "t2v", "model": "test-model", "ratio": "9:16", "resolution": "720p",
+                    "prompt": shot["video_request"]["prompt"], "durationSeconds": 4, "outputCount": 1,
+                    "references": []}
+        record["generation"] = settings
+        status = ["operation", "status", submit_id] + project
+        responses = iter([
+            (["node", "show"] + project + node, {"nodes": [{"result": "FOUND", "node": {
+                "nodeId": record["node_id"], "type": "video", "generation": settings}}]}),
+            (["node", "quote"] + project + node, {"items": [{"nodeId": record["node_id"], "maxCredits": 4}],
+                "totalMaxCredits": 4, "confirmable": True, "confirmationRequired": True}),
+            (["node", "confirm"] + project + node + ["--credit-ceiling", "4"], {
+                "creditConfirmationToken": "ephemeral-test-token", "creditCeiling": 4}),
+            (["node", "run"] + project + node + ["--submit-id", submit_id, "--credit-token", "ephemeral-test-token"], {
+                "items": [{"nodeId": record["node_id"], "submitId": submit_id, "state": "ACCEPTED", "resources": []}]}),
+            (status, {"operationRef": submit_id, "state": "running", "resources": [],
+                "submission": {"state": "in_progress", "resubmittable": False}}),
+            (status, {"operationRef": submit_id, "state": "succeeded", "submissionOutcome": "accepted",
+                "resources": [{"resourceId": resource_id, "state": "succeeded", "format": "mp4"}]}),
+            (["resource", "get", resource_id] + project, {"resourceId": resource_id, "status": "success", "type": "video"}),
+            (["resource", "download", resource_id] + project + ["--output", str(output)], None),
+        ])
+
+        def respond(args, **kwargs):
+            command, data = next(responses)
+            self.assertEqual(args, ["dreamina-canvas", "--format", "json", "--non-interactive"] + command)
+            if command[:2] == ["node", "run"]:
+                saved = workflow.read_json(self.directory / "state.json")["operations"][workflow.shot_key(shot)]
+                self.assertEqual((saved["phase"], saved["submit_id"], saved["reserved_credits"]),
+                                 ("submitting", submit_id, "4"))
+            if command[:2] == ["resource", "download"]:
+                output.write_bytes(b"mock-video")
+                data = {"resourceId": resource_id, "path": str(output), "size": output.stat().st_size,
+                        "sha256": workflow.sha256(output)}
+            return Mock(returncode=0, stdout=json.dumps({"schemaVersion": "2", "ok": True, "data": data}), stderr="")
+
+        with patch("workflow.cli_path", return_value="dreamina-canvas"), \
+                patch("workflow.subprocess.run", side_effect=respond), patch("workflow.uuid.uuid4", return_value=submit_id):
+            workflow.run_shot(self.directory, self.project, state, shot)
+            self.assertEqual(record["phase"], "submitted")
+            workflow.resume_shot(self.directory, state, shot)
+            self.assertEqual(record["phase"], "submitted")
+            workflow.resume_shot(self.directory, state, shot)
+        self.assertIsNone(next(responses, None))
+        self.assertEqual((record["phase"], record["submit_id"], record["file"]),
+                         ("downloaded", submit_id, str(output.resolve())))
+        self.assertNotIn("ephemeral-test-token", (self.directory / "state.json").read_text())
+
+    def test_nonconfirmable_quote_stops_before_confirmation(self):
+        shot, state, record = self.saved_run()
+        quote = {"items": [{"nodeId": record["node_id"], "maxCredits": 3}],
+                 "totalMaxCredits": 3, "confirmable": False}
+        with patch("workflow.read_node"), patch("workflow.generation", return_value=record["generation"]), \
+                patch("workflow.call_cli", return_value=quote) as provider:
+            with self.assertRaisesRegex(workflow.WorkflowError, "Node cannot be quoted"):
+                workflow.run_shot(self.directory, self.project, state, shot)
+        self.assertEqual(provider.call_count, 1)
+        self.assertEqual(provider.call_args.args[1][:2], ["node", "quote"])
+        self.assertNotIn("submit_id", record)
+
+    def test_canvas_v2_unresolved_operation_preserves_original_id_and_budget(self):
+        shot, state, record = self.saved_run()
+        submit_id = "22222222-2222-4222-8222-222222222222"
+        record.update(phase="needs_check", submit_id=submit_id, reserved_credits="3")
+        payload = {"schemaVersion": "2", "ok": False, "error": {"code": 40012, "operationRef": submit_id,
+            "diagnostics": [{"detail": "https://example.invalid/?token=private"}]}, "meta": {"requestId": "test-request"}}
+        response = Mock(returncode=20, stdout="", stderr=json.dumps(payload))
+        with patch("workflow.cli_path", return_value="dreamina-canvas"), \
+                patch("workflow.subprocess.run", return_value=response) as provider:
+            with self.assertRaisesRegex(workflow.WorkflowError, "40012.*test-request") as error:
+                workflow.resume_shot(self.directory, state, shot)
+            with self.assertRaises(workflow.WorkflowError):
+                workflow.run_shot(self.directory, self.project, state, shot)
+        self.assertNotIn("token=private", str(error.exception))
+        self.assertEqual(provider.call_count, 1)
+        self.assertEqual(provider.call_args.args[0][-5:], ["operation", "status", submit_id, "--project-id", record["project_id"]])
+        self.assertEqual((record["phase"], record["submit_id"], record["reserved_credits"]), ("needs_check", submit_id, "3"))
+
     def test_cli_json_failure_on_stderr_is_understood(self):
         payload = {"schemaVersion": "1", "ok": False, "error": {"code": "service.10000",
             "reason": "vip_membership_required", "requiredAction": "none", "requestId": "request-test"}}
