@@ -72,6 +72,21 @@ class ProductionTests(ProductionFixture):
         with self.assertRaisesRegex(p.Error, "already exists"):
             p.revise(self.directory, self.episode, self.shot, "v02")
 
+    def test_review_marks_downstream_references_without_flagging_unrelated_shots(self):
+        second, third, independent = (self.add_shot(number) for number in (2, 3, 4))
+        second["review"] = {"depends_on": [{"shot": core.shot_key(self.shot), "check": "Match bench position"}]}
+        third["review"] = {"depends_on": [{"shot": core.shot_key(second), "check": "Match starting pose"}]}
+        self.assertFalse(any(item["alerts"] for item in p.review_plan(self.episode)))
+
+        alternate = dict(self.shot, revision="v02")
+        self.episode["shots"].append(alternate)
+        self.episode["edit_order"][0] = core.shot_key(alternate)
+        report = {item["key"]: item for item in p.review_plan(self.episode)}
+        change = [core.shot_key(self.shot), core.shot_key(alternate)]
+        self.assertEqual(report[core.shot_key(second)]["alerts"][0]["chains"], [change])
+        self.assertEqual(report[core.shot_key(third)]["alerts"][0]["chains"], [change + [core.shot_key(second)]])
+        self.assertFalse(report[core.shot_key(independent)]["alerts"])
+
     def test_invalid_timing_rejected(self):
         for value in (True, -1, float("nan"), float("inf"), "bad"):
             with self.subTest(value=value), self.assertRaises(p.Error):
@@ -125,6 +140,33 @@ class MediaIntegrationTests(ProductionFixture):
         p.execute([self.ffmpeg, "-nostdin", "-v", "error", "-n", "-f", "lavfi", "-i",
                    "color=c=red:s=96x64", "-frames:v", "1", "-update", "1", str(path)])
         return path
+
+    def test_review_pack_uses_last_kept_frame_and_labels_unfilmed_reference(self):
+        source = self.directory / "two-colors.mp4"
+        p.execute([self.ffmpeg, "-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=red:s=96x64:r=4:d=0.5",
+                   "-f", "lavfi", "-i", "color=blue:s=96x64:r=4:d=0.5",
+                   "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0", "-c:v", "libx264", str(source)])
+        self.shot["review"] = {"media": source.name, "start_frame": 1, "end_frame": 2}
+        other = self.add_shot(2)
+        other.pop("review")
+        other["references"] = [{"file": self.image().name}]
+        result = p.review_pack(self.directory, self.episode)
+        folder = Path(result["directory"])
+        manifest = core.read_json(folder / "review.json")
+        self.assertEqual(manifest["shots"][0]["frames"], {"head": 1, "middle": 1, "tail": 1})
+        tail = folder / core.shot_key(self.shot) / "tail.png"
+        pixels = subprocess.check_output([self.ffmpeg, "-v", "error", "-i", str(tail),
+                                          "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+        self.assertGreater(pixels[0], 200)
+        self.assertLess(pixels[2], 30)
+        self.assertEqual(result["pending_media"], [core.shot_key(other)])
+        self.assertEqual(manifest["seams"][0]["status"], "reference")
+        self.assertTrue((folder / manifest["seams"][0]["file"]).is_file())
+
+        self.shot["review"]["end_frame"] = 5
+        with self.assertRaisesRegex(p.Error, "exceeds decoded video"):
+            p.review_pack(self.directory, self.episode)
+        self.assertEqual(list(folder.parent.iterdir()), [folder])
 
     def test_import_checks_real_media_and_preserves_extra_references(self):
         image = self.image()

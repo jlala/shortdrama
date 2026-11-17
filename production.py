@@ -548,6 +548,204 @@ def package(directory, project, render_directory):
     return {"directory": str(destination), "purpose": "internal_review", "files": checksums}
 
 
+def review_plan(episode):
+    shots = {}
+    for shot in plan_shots(episode):
+        shot_id, key = shot["shot_id"], core.shot_key(shot)
+        review = shot.get("review", {})
+        goal = shot.get("narrative_goal", "")
+        checks = shot.get("acceptance", [])
+        if not isinstance(review, dict):
+            raise Error(key + ": review must be an object")
+        if not isinstance(goal, str):
+            raise Error(key + ": narrative_goal must be text")
+        if not isinstance(checks, list) or any(not isinstance(check, str) or not check.strip() for check in checks):
+            raise Error(key + ": acceptance must be a list of check descriptions")
+        media = review.get("media")
+        start, end = review.get("start_frame", 0), review.get("end_frame")
+        if media is not None:
+            if not isinstance(media, str) or not media.strip():
+                raise Error(key + ": review.media must name a local video")
+            if type(start) is not int or type(end) is not int or not 0 <= start < end:
+                raise Error(key + ": review requires an explicit half-open frame range [start_frame, end_frame)")
+        elif "start_frame" in review or "end_frame" in review:
+            raise Error(key + ": frame ranges require review.media")
+        dependencies = review.get("depends_on", [])
+        if not isinstance(dependencies, list):
+            raise Error(key + ": review.depends_on must be a list")
+        alerts, references = [], []
+        for link in dependencies:
+            if not isinstance(link, dict) or not isinstance(link.get("shot"), str):
+                raise Error(key + ": each dependency requires a shot@revision")
+            source_id, _, revision = link["shot"].partition("@")
+            upstream = shots.get(source_id)
+            check = link.get("check")
+            if not upstream or not re.fullmatch(r"[A-Za-z0-9_-]+", revision) or not isinstance(check, str) or not check.strip():
+                raise Error(key + ": each dependency needs an earlier shot@revision and a check description")
+            causes = {}
+            if link["shot"] != upstream["key"]:
+                change = (link["shot"], upstream["key"])
+                causes[change] = list(change)
+            for upstream_alert in upstream["alerts"]:
+                for chain in upstream_alert["chains"]:
+                    causes.setdefault(tuple(chain[:2]), chain + [upstream["key"]])
+            references.append({"expected": link["shot"], "selected": upstream["key"], "check": check})
+            if causes:
+                alerts.append({"reference": link["shot"], "check": check, "chains": list(causes.values())})
+        reference = next((ref["file"] for ref in shot["references"] if isinstance(ref, dict) and ref.get("file")), None)
+        if reference is not None and not isinstance(reference, str):
+            raise Error(key + ": a local image reference must name a file")
+        shots[shot_id] = {"key": key, "goal": goal, "media": media, "range": [start, end] if media else None,
+                          "reference_image": reference, "checks": checks, "references": references, "alerts": alerts}
+    return list(shots.values())
+
+
+def review_frames(source, selected_range, folder):
+    start, end = selected_range
+    frame_indices = {"head": start, "middle": (start + end - 1) // 2, "tail": end - 1}
+    distinct = sorted(set(frame_indices.values()))
+    expression = "+".join(r"eq(n\,{})".format(index) for index in distinct)
+    pattern = folder / "frame-%d.png"
+    execute([tool("ffmpeg"), "-nostdin", "-v", "error", "-xerror", "-n", "-i", str(source),
+             "-map", "0:V:0", "-vf", "select=" + expression, "-frames:v", str(len(distinct)),
+             "-fps_mode", "passthrough", str(pattern)])
+    files = {index: folder / "frame-{}.png".format(position) for position, index in enumerate(distinct, 1)}
+    if any(not path.is_file() for path in files.values()):
+        raise Error("Review frame range exceeds decoded video: {} [{}–{})".format(source, start, end))
+    for label, index in frame_indices.items():
+        shutil.copyfile(files[index], folder / (label + ".png"))
+    for path in files.values():
+        path.unlink()
+    return frame_indices
+
+
+def review_grid(paths, columns, destination):
+    width, height, gap = 180, 320, 6
+    rows = (len(paths) + columns - 1) // columns
+    command = [tool("ffmpeg"), "-nostdin", "-v", "error", "-xerror", "-n", "-filter_complex_threads", "1"]
+    filters, tiles = [], []
+    cell = "scale={}:{}:force_original_aspect_ratio=decrease,pad={}:{}:(ow-iw)/2:(oh-ih)/2:color=0x262626,setsar=1,format=rgb24"
+    for index, path in enumerate(paths):
+        if path is None:
+            continue
+        command += ["-i", str(path)]
+        filters.append("[{}:v]{}[tile{}]".format(len(tiles), cell.format(width, height, width, height), index))
+        tiles.append(index)
+    filters.append("color=c=0x262626:s={}x{},format=rgb24[base]".format(
+        columns * width + (columns - 1) * gap, rows * height + (rows - 1) * gap))
+    for position, index in enumerate(tiles):
+        left, top = (index % columns) * (width + gap), (index // columns) * (height + gap)
+        base = "base" if position == 0 else "grid{}".format(position - 1)
+        filters.append("[{}][tile{}]overlay=x={}:y={}:format=rgb[grid{}]".format(base, index, left, top, position))
+    output = "grid{}".format(len(tiles) - 1) if tiles else "base"
+    execute(command + ["-filter_complex", ";".join(filters), "-map", "[" + output + "]",
+                       "-frames:v", "1", "-update", "1", str(destination)])
+
+
+def review_pack(directory, episode):
+    shots = review_plan(episode)
+    destination = export_dir(directory, "review")
+    try:
+        sources = {}
+        for item in shots:
+            if item["media"]:
+                folder = destination / item["key"]
+                folder.mkdir()
+                source = (directory / item["media"]).resolve()
+                if source not in sources:
+                    sources[source] = inspect_media(source, "video", decode=True)
+                item["source"] = sources[source]
+                item["frames"] = review_frames(source, item["range"], folder)
+            elif item["reference_image"]:
+                source = (directory / item["reference_image"]).resolve()
+                item["image"] = inspect_media(source, "image", decode=True)
+                folder = destination / item["key"]
+                folder.mkdir()
+                execute([tool("ffmpeg"), "-nostdin", "-v", "error", "-xerror", "-n", "-i", str(source),
+                         "-frames:v", "1", "-update", "1", str(folder / "reference.png")])
+                verified(item["image"])
+
+        def frame(item, label):
+            return destination / item["key"] / (label + ".png") if "frames" in item else None
+
+        def head(item):
+            return destination / item["key"] / "reference.png" if "image" in item else frame(item, "head")
+
+        boards = []
+        for offset in range(0, len(shots), 6):
+            page = shots[offset:offset + 6]
+            paths = []
+            for item in page:
+                paths.extend([head(item), frame(item, "middle"), frame(item, "tail")])
+            size = 9 if len(page) <= 3 else 18
+            name = "board-{:02}.png".format(len(boards) + 1)
+            review_grid(paths + [None] * (size - len(paths)), 3, destination / name)
+            boards.append({"file": name, "shots": [item["key"] for item in page]})
+
+        seams = []
+        for left, right in zip(shots, shots[1:]):
+            seam = {"from": left["key"], "to": right["key"], "file": None, "status": "pending"}
+            tail, first = frame(left, "tail"), head(right)
+            if tail and first:
+                seam["status"] = "reference" if "image" in right else "footage"
+                seam["file"] = "seam-{:02}.png".format(len(seams) + 1)
+                review_grid([tail, first], 2, destination / seam["file"])
+            seams.append(seam)
+
+        for source in sources.values():
+            verified(source)
+        manifest = {"episode_id": episode.get("episode_id"), "shots": shots, "boards": boards, "seams": seams}
+        (destination / "review.md").write_text(review_report(manifest), encoding="utf-8")
+        write_json(destination / "review.json", manifest)
+    except (Error, OSError):
+        shutil.rmtree(destination)
+        raise
+    return {"directory": str(destination), "review": str(destination / "review.md"),
+            "recheck": [item["key"] for item in shots if item["alerts"]],
+            "pending_media": [item["key"] for item in shots if "frames" not in item]}
+
+
+def review_report(manifest):
+    lines = ["# {} 接镜审片包".format(manifest["episode_id"] or ""), "",
+             "每行一镜，从左至右为首、中、尾。草稿参考图只放在左格。帧号从 0 起算。"
+             " 版本提醒来自已登记的引用关系，造型、表演与声音由审片确认。", "", "## 重查清单", ""]
+    for item in manifest["shots"]:
+        for alert in item["alerts"]:
+            for chain in alert["chains"]:
+                lines.append("- **{} 待重查**。{}。来源变化：{}。".format(
+                    item["key"], alert["check"].rstrip("。"), " → ".join(chain)))
+    if lines[-1] == "":
+        lines.append("已登记的接镜参考没有版本冲突。")
+    lines += ["", "## 宫格", ""]
+    for board in manifest["boards"]:
+        lines += ["镜头顺序：" + "、".join(board["shots"]), "", "![宫格]({})".format(board["file"]), ""]
+    lines += ["## 剪点对照", ""]
+    for seam in manifest["seams"]:
+        label = "{} → {}".format(seam["from"], seam["to"])
+        if seam["status"] == "reference":
+            lines += [label + "（右侧为静态参考，待新镜视频）", "",
+                      "![左：上一镜末帧；右：下一镜参考图]({})".format(seam["file"]), ""]
+        elif seam["status"] == "footage":
+            lines += [label, "", "![左：上一镜末帧；右：下一镜首帧]({})".format(seam["file"]), ""]
+        else:
+            lines += [label + "：待齐两镜视频。", ""]
+    lines += ["## 镜头与检查项", ""]
+    for item in manifest["shots"]:
+        key = item["key"]
+        lines.append("- **{}** {}".format(key, item["goal"]).rstrip())
+        if "frames" in item:
+            lines.append("  - 源片：`{}`，范围 `[{}, {})`，[实际尾帧 {}]({}/tail.png)。".format(
+                Path(item["source"]["file"]).name, *item["range"], item["frames"]["tail"], key))
+        elif "image" in item:
+            lines.append("  - 待视频。[现有静态参考]({}/reference.png)。".format(key))
+        else:
+            lines.append("  - 待视频和参考图。")
+        for reference in item["references"]:
+            lines.append("  - 接镜参考 `{}`。{}".format(reference["expected"], reference["check"]))
+        lines.extend("  - [ ] " + check for check in item["checks"])
+    return "\n".join(lines) + "\n"
+
+
 def audit(files, kind, high_budget=False):
     infos, problems, hashes = [], [], set()
     for file in files:
@@ -579,6 +777,7 @@ def main(argv=None):
     parser.add_argument("--project-dir", type=Path)
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("storyboard", help="Validate authored shots and export Markdown/CSV/prompts/SRT")
+    sub.add_parser("review-pack", help="Export frame-accurate review boards, seams and dependency alerts")
     for name in ("import", "select", "revise", "narrate"):
         child = sub.add_parser(name)
         child.add_argument("--shot")
@@ -615,6 +814,13 @@ def main(argv=None):
             result = inspect_media(args.file, decode=True)
         elif args.command == "audit":
             result = audit(args.files, args.kind, args.high_budget)
+        elif args.command == "review-pack":
+            if not args.project_dir:
+                raise Error("--project-dir is required for this command")
+            directory = args.project_dir.resolve()
+            with core.project_lock(directory):
+                _, episode = core.load_inputs(directory)
+                result = review_pack(directory, episode)
         else:
             if not args.project_dir:
                 raise Error("--project-dir is required for this command")
