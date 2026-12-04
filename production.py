@@ -12,6 +12,7 @@ import io
 import json
 import math
 import os
+from functools import lru_cache
 from fractions import Fraction
 from pathlib import Path
 import re
@@ -42,16 +43,34 @@ def write_json(path, value):
             os.unlink(temporary)
 
 
+@lru_cache(maxsize=16)
+def video_filters(binary):
+    probe = subprocess.run([binary, "-hide_banner", "-filters"], capture_output=True, text=True, timeout=15)
+    return set(re.findall(r"^\s*[.A-Z|]{3,}\s+(\w+)\s+", probe.stdout, re.M))
+
+
 def tool(name):
-    for candidate in (ROOT / ".tools/bin" / name, Path("/opt/homebrew/opt/ffmpeg-full/bin") / name,
-                      Path("/usr/local/opt/ffmpeg-full/bin") / name, Path("/opt/homebrew/bin") / name,
-                      Path("/usr/local/bin") / name):
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            return str(candidate)
-    found = shutil.which(name)
-    if not found:
+    override = os.environ.get("SHORTDRAMA_" + name.upper())
+    if override:
+        found = shutil.which(override)
+        if not found:
+            raise Error("Cannot execute configured " + name)
+        return found
+    candidates = [ROOT / ".tools/bin" / name]
+    if name == "ffmpeg":
+        candidates += [Path("/opt/homebrew/opt/ffmpeg-full/bin") / name, Path("/usr/local/opt/ffmpeg-full/bin") / name]
+    candidates += [Path(folder) / name for folder in os.get_exec_path()]
+    choices = [str(path) for path in candidates if path.is_file() and os.access(path, os.X_OK)]
+    if not choices:
         raise Error("Install {} before using media commands".format(name))
-    return found
+    if name == "ffmpeg":
+        for path in dict.fromkeys(choices):
+            if {"drawtext", "subtitles"} <= video_filters(path):
+                return path
+        for path in dict.fromkeys(choices):
+            if "drawtext" in video_filters(path):
+                return path
+    return choices[0]
 
 
 def execute(arguments, timeout=600, cwd=None, reject_missing_glyphs=False):
@@ -70,6 +89,7 @@ def execute(arguments, timeout=600, cwd=None, reject_missing_glyphs=False):
 
 def subtitle_font():
     candidates = (
+        (os.environ.get("SHORTDRAMA_SOURCE_HAN_FONT") or "", "Source Han Sans SC"),
         (ROOT / ".tools/fonts/source-han-sans-2.005R/SourceHanSansSC-Regular.otf", "Source Han Sans SC"),
         ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", "Noto Sans CJK SC"),
     )

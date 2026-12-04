@@ -56,6 +56,9 @@ def classify(directory, request):
         and re.search(r"修|改|换|重录|重配|纠正", instruction)
         and not re.search(r"改剧[本情]|重拍|改画面|改分镜", instruction)
     )
+    if (not new and not dialogue and not negated and
+            re.search(r"局部修画|修画面|只修.{0,24}(?:画面|背景|窗格)|画面局修", instruction)):
+        return {"route": "picture_fix"}
     if narrow and (len(lines) in (1, 2) or FRAMES.search(instruction) or requested_times(instruction)):
         if len(lines) == 1 and re.search(
             r"(?:改成|改为|换成|换为|目标对白[：:]?)\s*$", request[: QUOTED.search(request).start()]
@@ -75,7 +78,7 @@ def classify(directory, request):
     packet = {
         "stage": "intake",
         "request": request,
-        "output": "判断实际制作意图。content 交 JSON，route 为 new_episode、dialogue_fix、resume 或 clarify。"
+        "output": "判断实际制作意图。content 交 JSON，route 为 new_episode、dialogue_fix、picture_fix、resume 或 clarify。"
         "对白局修可填 original、target，逐字摘自请求。若涉及重拍、混合范围或仅询问、取消、意图不明，交 clarify 和具体问题。",
     }
     with roles.director_lock(directory):
@@ -86,6 +89,7 @@ def classify(directory, request):
     if not isinstance(result, dict) or result.get("route") not in (
         "new_episode",
         "dialogue_fix",
+        "picture_fix",
         "resume",
         "clarify",
     ):
@@ -201,7 +205,7 @@ def address(directory, state, args, request, route):
         active.update(
             ep
             for ep, repairs in state.get("dialogue_repairs", {}).items()
-            if any(not r.get("pinned") for r in repairs.values())
+            if any(not r.get("pinned") and not r.get("shot_selection") for r in repairs.values())
         )
         return (
             (active.pop(), None)
@@ -209,6 +213,8 @@ def address(directory, state, args, request, route):
             else clarify("请指定要继续的集号。", episodes=sorted(active))
         )
     numbered = [e for e in sequential if e in finals]
+    if route == "picture_fix":
+        return (next(iter(flows)), None) if len(flows) == 1 else clarify("请指定局修的集号和镜号。")
     if route == "dialogue_fix":
         return (numbered[-1], None) if numbered else clarify("请指定要修改的集号及定稿或候选底片。")
     return "E" + str(int(numbered[-1][1:]) + 1 if numbered else 1).zfill(width), None
@@ -242,7 +248,7 @@ def describe(directory, args, state, request, intent, span):
     repair = args.repair
     orders = state.get("role_workflows", {})
     if route == "resume":
-        repairs = [k for k, v in state.get("dialogue_repairs", {}).get(ep, {}).items() if not v.get("pinned")]
+        repairs = [k for k, v in state.get("dialogue_repairs", {}).get(ep, {}).items() if not v.get("pinned") and not v.get("shot_selection")]
         if not repair and repairs and not re.search(r"整集|全流程", request):
             if len(repairs) > 1 or (ep in orders and not orders[ep].get("pinned")):
                 return clarify("请指定整集或正在进行的对白返修单。", episode=ep, repairs=repairs)
@@ -252,8 +258,27 @@ def describe(directory, args, state, request, intent, span):
         return {"next_action": "opened", "route": route, "episode": ep, "repair": repair, "reused": True}
     if route == "new_episode" and (repair or span or args.base_file or args.replacement_audio):
         return clarify("请求同时涉及整集和局修参数，请明确范围。")
+    shot_key = getattr(args, "shot", None)
+    if route == "picture_fix" and args.replacement_audio:
+        return clarify("修画范围需要保留原音轨。", episode=ep)
+    if route == "new_episode" and shot_key:
+        return clarify("请指定单镜修订单或整集开工。", episode=ep)
+    if route == "picture_fix" and not shot_key:
+        tokens = re.findall(r"(?i)(?<![A-Za-z0-9])(?:E[0-9]+-)?S[0-9]+(?:@v[0-9]+)?(?![A-Za-z0-9])", QUOTED.sub("", request))
+        sheet = core.episode_path(directory, ep)
+        requested = {token.lower() for token in tokens}
+        matches = []
+        if sheet.is_file():
+            for candidate in core.batch_shots(core.read_json(sheet)):
+                key = core.shot_key(candidate)
+                names = (key, candidate["shot_id"], key.rsplit("-", 1)[-1], candidate["shot_id"].rsplit("-", 1)[-1])
+                if requested.intersection(name.lower() for name in names):
+                    matches.append(key)
+        if len(matches) != 1:
+            return clarify("请用 --shot 指定一个当前镜号@版本。", episode=ep)
+        shot_key = matches[0]
     key = roles.digest(
-        [request, ep, route, repair, span, str(args.base_file or ""), str(args.replacement_audio or "")]
+        [request, ep, route, repair, span, str(args.base_file or ""), str(args.replacement_audio or "")] + ([shot_key] if shot_key else [])
     )
     record = state.get("intake_requests", {}).get(key)
     if record:
@@ -268,7 +293,19 @@ def describe(directory, args, state, request, intent, span):
         if draft.is_file():
             plan["brief_text"] += "\n\n已有分集剧本候选：" + str(draft.relative_to(directory))
         return plan
-    plan["repair"] = repair or "line-" + key[:12]
+    plan["repair"] = repair or ("picture-" if route == "picture_fix" else "line-") + key[:12]
+    if shot_key:
+        _, sheet = core.load_inputs(directory, ep)
+        shot = next((s for s in core.batch_shots(sheet) if core.shot_key(s) == shot_key), None)
+        if not shot:
+            return clarify("请指定本集当前采用的镜头版本。", episode=ep)
+        take = media.local_result(directory, state, shot)
+        if args.base_file and core.sha256(roles.project_file(directory, str(args.base_file))) != take["sha256"]:
+            return clarify("底片文件与镜头当前候选不同。", episode=ep)
+        plan.update(shot=shot_key, base={"file": take["file"], "sha256": take["sha256"]})
+        if intent.get("target"):
+            plan["brief_text"] += "\n\n目标对白：" + intent["target"]
+        return plan
     pinned = state.get("current_final", {}).get(ep)
     versions = state.get("finals", {}).get(ep, {})
     requested = {
@@ -310,10 +347,13 @@ def open_request(directory, args, request, intent, span, frame_window):
     if "next_action" in intent_plan:
         return intent_plan
     ep, route, repair = intent_plan["episode"], intent_plan["route"], intent_plan["repair"]
-    if route == "dialogue_fix" and not span:
+    if route in ("dialogue_fix", "picture_fix") and not span:
         times = requested_times(QUOTED.sub("", request))
         if times:
             resolved = time_span(intent_plan["base"], *times)
+        elif route == "picture_fix" and (after := re.search(r"第?([0-9]+(?:\.[0-9]+)?)\s*秒(?:起|以?后)", request)):
+            end = media.frame_positions(Path(intent_plan["base"]["file"]))[-1]
+            resolved = time_span(intent_plan["base"], round(float(after[1]) * 1000), round(end * 1000))
         elif intent.get("original"):
             resolved = checked_span(project, ep, intent_plan["base"], intent["original"])
         else:
@@ -353,7 +393,7 @@ def open_request(directory, args, request, intent, span, frame_window):
                 *resolved,
                 frame_window,
                 str(args.replacement_audio) if args.replacement_audio else None,
-                persist=False,
+                persist=False, kind=route, shot=current.get("shot"),
             )
         record = {"route": route, "episode": ep, "repair": repair, "brief": str(brief)}
         state.setdefault("intake_requests", {})[current["key"]] = record

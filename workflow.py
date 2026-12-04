@@ -574,6 +574,7 @@ def resume_shot(directory, state, shot):
     checksum = sha256(destination)
     if checksum != download.get("sha256"):
         raise WorkflowError("Downloaded file checksum differs from the CLI result")
+    record.setdefault("downloaded_at", timestamp())
     record.update(phase="downloaded", file=str(destination.resolve()), sha256=checksum,
                   size=destination.stat().st_size, playback_review="pending")
     write_state(directory, state)
@@ -1048,6 +1049,7 @@ def kling_resume(directory, state, shot):
         # The partial file is kept under its name; the next resume downloads to a new name.
         raise WorkflowError("Kling download truncated ({} of {} bytes); resume queries the same task again"
                             .format(size, declared))
+    record.setdefault("downloaded_at", timestamp())
     record.update(phase="downloaded", resource_id=record["generation_id"], file=str(destination.resolve()),
                   sha256=sha256(destination), size=size,
                   length_check="content_length" if declared is not None else "not_declared",
@@ -1272,6 +1274,7 @@ def jimeng_resume(directory, state, shot):
             output_dir.rmdir()
         write_state(directory, state)
         return record
+    record.setdefault("downloaded_at", timestamp())
     record.update(phase="downloaded", resource_id=record["generation_id"], file=str(files[0].resolve()),
                   sha256=sha256(files[0]), size=files[0].stat().st_size, watermark="unknown",
                   playback_review="pending")

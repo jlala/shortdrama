@@ -163,7 +163,7 @@ class PipelineTests(unittest.TestCase):
                 core.write_state(directory, state)
             return record
 
-        def submit(directory, project, state, shots, identities):
+        def submit(directory, project, state, shots, identities, **kwargs):
             self.assertEqual(state["operations"][foreign]["phase"], "downloaded")
             keys = [core.shot_key(shot) for shot in shots]
             self.assertEqual(keys, ["A@v01"])

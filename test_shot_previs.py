@@ -56,6 +56,10 @@ class ShotPrevisTests(CanvasFixture):
         self.deliver(repair, {"still":"blue.png"}, fail="起势")
         self.deliver(repair, {"sketches": sketches})
         a2 = self.cli("role-task")
+        board = a2["motion_board"]
+        self.assertTrue(Path(board["image"]["file"]).is_file())
+        self.assertEqual([c["label"] for c in board["cells"] if c["label"].startswith("pose")],
+                         ["pose 1", "pose 2", "pose 3"])
         self.assertNotEqual(a2["task_id"], a["task_id"])
         movie = media.inspect_media(a2["material"]["motion"]["file"], decode=True,count_frames=True)
         self.assertEqual(movie["video_codec"],"gif")

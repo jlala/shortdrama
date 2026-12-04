@@ -326,6 +326,10 @@ class MediaIntegrationTests(ProductionFixture):
     def test_visible_subtitles_and_narration_gain_in_actual_output(self):
         if not p.re.search(r"\bsubtitles\s+V->V", p.execute([self.ffmpeg, "-hide_banner", "-filters"])):
             self.skipTest("FFmpeg lacks libass subtitle rendering")
+        try:
+            p.subtitle_font()
+        except p.Error as exc:
+            self.skipTest(str(exc))
         image = self.image()
         p.import_media(self.directory, self.episode, self.state, self.shot, image, "image", "test")
         sound = self.directory / "voice.wav"

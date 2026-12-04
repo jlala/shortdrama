@@ -16,6 +16,8 @@ import workflow as core
 import image_jobs
 import intake
 import novel_batch
+import review_queue
+import shot_edits
 import role_flow as roles
 import canvas_assets
 import canvas_video
@@ -288,7 +290,7 @@ def frame_window(path, start, end):
     return float(first), float(last - first)
 
 
-def review_shot(directory, project, episode, state, shot, decision, note, start, end, usable_tracks=None):
+def review_shot(directory, project, episode, state, shot, decision, note, start, end, usable_tracks=None, repair_choice=None, candidate_sha256=None):
     if not note.strip() or type(start) is not int or type(end) is not int or not 0 <= start < end:
         raise Error("Review needs a note and a nonempty source-frame range [start, end)")
     key = core.shot_key(shot)
@@ -298,6 +300,8 @@ def review_shot(directory, project, episode, state, shot, decision, note, start,
     previous = state.get("reviews", {}).get(key)
     if previous and previous["decision"] == decision and previous["inputs"] == item["inputs"] and (
             previous["start_frame"], previous["end_frame"], previous["note"]) == (start, end, note):
+        if repair_choice != previous.get("repair") or candidate_sha256 not in (None, previous["sha256"]):
+            raise Error("This review already selected a different candidate")
         if item["status"] in ("approved", "revise"):
             return previous
     if previous:
@@ -305,6 +309,23 @@ def review_shot(directory, project, episode, state, shot, decision, note, start,
     if decision == "approve" and item["status"] != "await_review":
         raise Error("Approval requires reviewed prerequisites and a local candidate: " + key)
     record = media.local_result(directory, state, shot)
+    original = record
+    options = shot_edits.matching_repairs(state, episode, shot, original)
+    if repair_choice:
+        flow = options.get(repair_choice)
+        if not flow or roles.cursor(directory, project, state, episode["episode_id"], repair_choice)[0] != "creator":
+            raise Error("Select a current repair of this shot that passed QC")
+        edit = flow["accepted"]["film-editor"]["details"]
+        if (decision != "approve" or candidate_sha256 != edit["video_sha256"]
+                or flow["accepted"]["quality-reviewer"]["details"]["decision"] != "pass"):
+            raise Error("Approval must identify the exact reviewed repair candidate and hash")
+        record = {"file":edit["video"], "sha256":edit["video_sha256"], "source":"local_repair",
+                  "input":media.content_snapshot(directory,shot), "base_take":original,
+                  "repair":repair_choice, "generation_id":original.get("generation_id")}
+    elif candidate_sha256 is not None and candidate_sha256 != original["sha256"]:
+        raise Error("Candidate hash differs from the current original")
+    elif candidate_sha256 is None and any(f["accepted"].get("film-editor") for f in options.values()):
+        raise Error("Choose the original or a repaired candidate explicitly with candidate_sha256")
     frozen = state["operations"].get(key, {}).get("schedule_inputs")
     if decision == "approve" and frozen is not None and frozen != item["inputs"]:
         raise Error("Inputs changed after dispatch; review a new revision")
@@ -333,6 +354,15 @@ def review_shot(directory, project, episode, state, shot, decision, note, start,
         review.update(extract_frame(directory / "media" / key / "review", path, info["sha256"], end - 1))
         state["selected"][shot["shot_id"]] = {"revision": shot["revision"], "file": str(path),
             "resource_id": record.get("resource_id"), "sha256": info["sha256"], "note": note, "selected_at": core.timestamp()}
+    if repair_choice:
+        review.update(repair=repair_choice, base_sha256=original["sha256"])
+        state.setdefault("local_results", {})[key] = record
+    if decision == "approve":
+        for name, order in options.items():
+            order["shot_selection"] = {"shot":key, "sha256":record["sha256"], "adopted":name == repair_choice}
+            stops = order.get("production_stops", [])
+            if stops and not stops[-1].get("closed_at"):
+                stops[-1]["closed_at"] = core.timestamp()
     if tracks:
         collection = state.setdefault("edit_tracks", {}).setdefault(episode["episode_id"], {})
         for name, receipt in tracks.items():
@@ -393,11 +423,12 @@ def dispatch(directory, project, episode, state, limit, *, prepare_nodes=True):
         if (canvas, team) != (receipt["project_id"], receipt["team_id"]):
             raise Error("Video node receipt belongs to another canvas or space")
         return novel_batch.submit(directory, dict(project, canvas_project_id=canvas, team_id=team), state, batch,
-                                  identities, prepared=state["video_nodes"])
+                                  identities, prepared=state["video_nodes"], episode_id=ep)
     if project.get("generator") == "jimeng-novel":
-        return novel_batch.submit(directory, project, state, batch, identities)
+        return novel_batch.submit(directory, project, state, batch, identities, episode_id=ep)
     for shot in batch:
         core.execute_step("save", directory, project, state, shot)
+        state["operations"][core.shot_key(shot)]["episode_id"] = ep
         core.execute_step("quote", directory, project, state, shot)
     total = sum(core.credits(state["operations"][k]["quote_credits"]) for k in scoped)
     core.check_budget(project, state, batch[0], total)
@@ -439,6 +470,8 @@ def final_record(directory, state, episode_id, version, file, note, repair=None)
     if not note.strip():
         raise Error("Record the creator's approval")
     flow = roles.order(state, episode_id, repair)
+    if repair and flow and shot_edits.bound_shot(state, episode_id, flow):
+        raise Error("Use shot review to select a single-shot repair; pin-final requires an episode master")
     if repair and flow is None:
         raise Error("Unknown dialogue repair")
     if repair is None:
@@ -615,21 +648,8 @@ def refresh_role_delivery(directory, project, state, ep):
 
 
 def shot_review_task(directory, project, state, episode, plan):
-    shots = {core.shot_key(s): s for s in episode["shots"]}
-    candidates = []
+    candidates = review_queue.candidates(directory, project, state, episode, plan)
     flow, facts = roles.context(directory, project, state, episode["episode_id"])
-    for item in plan["items"]:
-        if item["status"] == "await_review":
-            shot = shots[item["shot"]]
-            record = media.local_result(directory, state, shot)
-            candidates.append({"shot": item["shot"], "file": record["file"], "sha256": record["sha256"],
-                               "generation_id": record.get("generation_id"), "resource_id": record.get("resource_id"),
-                               "video_frames": record.get("video_frames"), "duration_seconds": record.get("duration"),
-                               "acceptance": shot.get("acceptance"), "inputs": item["inputs"],
-                               "references": shot["references"], "asset_ids": shot.get("asset_ids", []),
-                               "schedule": shot.get("schedule"), "upstream_reviews": {
-                                   link["shot"]: state.get("reviews", {}).get(link["shot"])
-                                   for link in dependencies(shot)}})
     packet = dict(roles.skill("quality-reviewer"), stage="shot_review", candidates=candidates, coordinator="总导演",
                 route="new_episode", selected_skills=list(roles.ROLES),
                 inputs=facts, upstream={key: dict(flow["accepted"][key]["artifact"], receipt_id=flow["accepted"][key]["id"])
@@ -637,7 +657,7 @@ def shot_review_task(directory, project, state, episode, plan):
                 project_dir=str(directory), episode=episode["episode_id"],
                 task_id=fingerprint([facts, [flow["accepted"][k]["id"] for k in roles.ROLES[:4]], candidates]),
                 shot_sheet=str(core.episode_path(directory, episode["episode_id"])),
-                output="单镜 JSON：shot、decision（approve/revise）、start_frame、end_frame。note 写实际审片证据。可在 usable_tracks 单独签收另一用途的音轨或画面范围。")
+                output="单镜 JSON：shot、decision（approve/revise）、start_frame、end_frame。若采用修订版，附 repair 与 candidate_sha256；有修订候选而采用原片时明确原片哈希。note 写实际审片证据。可在 usable_tracks 单独签收另一用途的音轨或画面范围。")
     return roles.with_blocker(flow, packet)
 
 
@@ -669,7 +689,7 @@ def ensure_dialogue_audit(directory, ep, repair=None):
     project = core.read_json(directory / "project.json")
     state = core.load_state(directory, project)
     flow = roles.order(state, ep, repair)
-    if not flow or "film-editor" not in flow["accepted"]:
+    if not flow or flow.get("shot_selection") or "film-editor" not in flow["accepted"]:
         return None
     if roles.cursor(directory, project, state, ep, repair)[0] != "dialogue_audit":
         return flow.get("dialogue_audit")
@@ -689,7 +709,10 @@ def ensure_dialogue_audit(directory, ep, repair=None):
 
 
 def current_role_task(directory, project, state, ep, repair=None, *, focus=None, shot=None):
-    if roles.order(state, ep, repair) is None:
+    flow = roles.order(state, ep, repair)
+    if repair and flow and flow.get("shot_selection"):
+        return {"stage":"complete", "selection":flow["shot_selection"]}
+    if flow is None:
         raise Error("Start a role workflow for this episode with role-start --brief")
     if repair is None:
         refresh_role_delivery(directory, project, state, ep)
@@ -877,7 +900,8 @@ def execute_role(directory, ep, repair=None, *, retry_blocked=True):
             _, episode = core.load_inputs(directory, ep)
             shot = next(s for s in episode["shots"] if core.shot_key(s) == data["shot"])
             rec = review_shot(directory, project, episode, state, shot, data["decision"], note,
-                              data.get("start_frame"), data.get("end_frame"), data.get("usable_tracks"))
+                              data.get("start_frame"), data.get("end_frame"), data.get("usable_tracks"),
+                              data.get("repair"), data.get("candidate_sha256"))
         else:
             content = roles.required_text(reply.get("content"), "worker content")
             path = roles.stage_result(directory, ep, packet["role"], content.encode("utf-8"))
@@ -902,6 +926,9 @@ def brief_output(directory, ep, result):
     for k in ("stage", "role", "task_id", "shot", "job_id", "blocked"):
         if k in packet:
             brief[k] = packet[k]
+    if packet.get("stage") == "shot_review" and packet.get("candidates"):
+        first = packet["candidates"][0]
+        brief["first_review"] = {k:first[k] for k in ("shot","file","downstream_shots","repairs")}
     if "order" in result:
         brief["order"] = {k: v for k, v in result["order"].items() if k in keys}
     plan = result.get("plan", result)
@@ -924,6 +951,8 @@ def advance(directory, episode_id, limit, size, repair=None, *, wait_for_lock=Fa
         if repair and flow is None:
             raise Error("Unknown dialogue repair; open the work order with role-start")
         managed = flow is not None
+        if repair and flow and flow.get("shot_selection"):
+            return {"next_action":"complete", "repair":repair, "selection":flow["shot_selection"]}
         if managed:
             if repair is None:
                 refresh_role_delivery(directory, project, state, episode_id)
@@ -945,6 +974,10 @@ def advance(directory, episode_id, limit, size, repair=None, *, wait_for_lock=Fa
                 return role_handoff({"recovered": recovery["items"], "errors": recovery["errors"]}, packet)
             if packet["stage"] == "creator":
                 candidate = flow["accepted"]["film-editor"]["details"]
+                shot_key = shot_edits.bound_shot(state, episode_id, flow) if repair else None
+                if shot_key:
+                    return {"next_action":"complete" if flow.get("shot_selection") else "review_shots", "shot":shot_key,
+                            "repair": repair, "candidate":candidate}
                 pinned = state.get("current_final", {}).get(episode_id)
                 approved = state.get("finals", {}).get(episode_id, {}).get(pinned, {})
                 qc = flow["accepted"]["quality-reviewer"]["details"]
@@ -1153,6 +1186,7 @@ def main(argv=None):
     produce = sub.add_parser("produce", help="Open and run a production order from one natural-language request")
     produce.add_argument("request")
     produce.add_argument("--open-only",action="store_true",help="Create or locate the order without running roles")
+    produce.add_argument("--shot", help="Single-shot repair target (shot@revision)")
     produce.add_argument("--base-file",type=Path)
     produce.add_argument("--replacement-audio",type=Path)
     produce.add_argument("--start-frame",type=int)
@@ -1168,6 +1202,8 @@ def main(argv=None):
     origin = begin.add_mutually_exclusive_group()
     origin.add_argument("--from-episode", help="Use this pinned predecessor instead of the preceding numbered episode")
     origin.add_argument("--standalone", action="store_true", help="Start without a preceding episode handoff")
+    begin.add_argument("--kind", choices=("dialogue_fix","picture_fix"), default="dialogue_fix")
+    begin.add_argument("--shot", help="Bind the repair to a single active take")
     begin.add_argument("--base-file", help="Repair baseline MP4 (default: this episode's pinned final)")
     begin.add_argument("--start-frame", type=int, help="First affected frame of the repair baseline")
     begin.add_argument("--end-frame", type=int, help="Exclusive end frame of the repair")
@@ -1205,6 +1241,10 @@ def main(argv=None):
     audit = sub.add_parser("audit-credits", help="Read billing history for one original short-drama run")
     audit.add_argument("--shot", required=True, help="shot@revision")
     audit.add_argument("--date", help="Billing date in UTC+8 (defaults to the original submission date)")
+    queue = sub.add_parser("review-queue", help="List pending cuts, local alternatives and downstream shots")
+    queue.add_argument("--shot", help="Limit to one pending shot revision")
+    queue.add_argument("--preview", metavar="REPAIR", help="Render original and repair in cut context")
+    sub.add_parser("episode-report", help="Show this episode's recorded costs, adopted ranges and stop times")
     receipt = sub.add_parser("attach-receipt", help="Restore a missing native batch receipt")
     receipt.add_argument("--batch", required=True)
     receipt.add_argument("--file", required=True, type=Path)
@@ -1234,6 +1274,8 @@ def main(argv=None):
     track.add_argument("--note", required=True)
     r = sub.add_parser("review")
     r.add_argument("--shot", required=True, help="shot@revision")
+    r.add_argument("--use-repair", help="Adopt an exact QC-approved local shot repair")
+    r.add_argument("--candidate-sha256", help="Identify the original or repaired file reviewed")
     r.add_argument("--decision", choices=("approve", "revise"), required=True)
     r.add_argument("--start-frame", type=int, default=0)
     r.add_argument("--end-frame", type=int, required=True, help="Exclusive source frame")
@@ -1335,6 +1377,23 @@ def main(argv=None):
             result = overview(directory, project, core.load_state(directory, project))
         elif args.command == "audit-credits":
             result = novel_batch.audit_credits(directory, core.load_state(directory, project), args.shot, args.date)
+        elif args.command in ("review-queue", "episode-report"):
+            project, episode = core.load_inputs(directory, args.episode)
+            state = core.load_state(directory, project)
+            if args.command == "episode-report":
+                result = review_queue.episode_report(directory,state,episode)
+            else:
+                plan = build_plan(directory, project, episode, state)
+                rows = review_queue.candidates(directory, project, state, episode, plan)
+                if args.shot:
+                    rows = [row for row in rows if row["shot"] == args.shot]
+                    if not rows:
+                        raise Error("No pending review for that shot revision")
+                result = {"episode":episode["episode_id"], "candidates":rows}
+                if args.preview:
+                    if not args.shot:
+                        raise Error("Choose --shot for a comparison preview")
+                    result["preview"] = review_queue.comparison(directory,episode["episode_id"],rows[0],args.preview)
         elif args.command == "usage":
             result = roles.episode_usage(directory, args.episode)
         elif args.command == "plan":
@@ -1349,9 +1408,10 @@ def main(argv=None):
                         if args.from_episode or args.standalone:
                             raise Error("Use the same episode's --base-file for a dialogue repair")
                         roles.start_repair(directory, state, args.episode, args.repair, args.brief, args.base_file,
-                                           args.start_frame, args.end_frame, frame_window, args.replacement_audio)
+                                           args.start_frame, args.end_frame, frame_window, args.replacement_audio,
+                                           kind=args.kind, shot=args.shot)
                     else:
-                        if any(v is not None for v in (args.base_file, args.start_frame, args.end_frame, args.replacement_audio)):
+                        if args.kind != "dialogue_fix" or any(v is not None for v in (args.shot, args.base_file, args.start_frame, args.end_frame, args.replacement_audio)):
                             raise Error("Use --repair NAME for a local dialogue correction")
                         roles.start(directory, project, state, args.episode, args.brief, args.from_episode, standalone=args.standalone)
                     result = current_role_task(directory, project, state, args.episode, args.repair)
@@ -1438,7 +1498,8 @@ def main(argv=None):
                                                          args.start_frame, args.end_frame, args.note)
                         else:
                             result = review_shot(directory, project, episode, state, shot, args.decision,
-                                                 args.note, args.start_frame, args.end_frame)
+                                                 args.note, args.start_frame, args.end_frame, repair_choice=args.use_repair,
+                                                 candidate_sha256=args.candidate_sha256)
                     else:
                         edit = core.read_json(directory / args.timeline) if args.timeline else None
                         size = args.size

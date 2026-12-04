@@ -11,6 +11,7 @@
 - `canvas_video.py` 在摄影分镜验收后按就绪镜头创建视频节点，绑定定稿参考或正式首尾帧。先回读核价，再由已有生成授权决定提交。
 - 自然语言制作请求可用 `pipeline.py --project-dir 项目目录 produce --brief-output "请求"` 建单并续跑，`--open-only` 只开工。美术、摄影缺图时依各自 Skill 提交生图请求并在候选返回后验收。
 - 由一个总导演 Agent 按本次请求选择工序。开新集走完整六角色流程；已有定稿或候选只修一句对白时，定位原句与源帧范围，用 `--repair 工单名` 进入剪辑、审片两步。总导演每张工单只加载当前角色 Skill，以简报、定稿快照、资产与审片回执承接工作。桌面发起常规制作时使用 `produce --brief-output`，恢复已开工的集时使用 `advance --watch --run-roles --brief-output`，让同一进程处理等待与调度。桌面侧复用已启动的进程，在结果到达、状态改变或需要创作者处理时取回输出。创作者的新决定随对应简报、交付说明或返修工单登记；需要核图、试听或查看错误时，从摘要引用打开对应原件。扩大到剧情、重拍或改画面时重新界定范围。
+- 单镜待审与局部修画见 `pipeline.py review-queue` 和 `produce --shot`，分集费用与采用范围见 `episode-report`。局修以独立候选交付，单镜选用由 `review` 登记。
 - `test_workflow.py`、`test_production.py`：根目录下的自动化测试；`examples/`：可复制的 JSON 输入与咖啡示例。
 - `docs/`：创作规范、执行规格和 CLI 核验；`scripts/`：剧本与设定；`assets/`：参考图和素材。
 - `runs/`、`.tools/`、`.cache/` 为忽略的本地目录；`一笔水浒/` 也仅留本地，按 `story/`、`cast/`、`shots/`、`out/` 组织。

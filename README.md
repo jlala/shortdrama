@@ -187,6 +187,27 @@ python3 pipeline.py --project-dir 项目目录 --episode E0006 review-handoff \
 
 状态接续按实片证据确认，直接接帧需核对两份实际末帧的 SHA-256。能沿用的镜头保留原选片与报价；接点改变时摄影交新版，仅重审受影响链。历史定稿可用 `handoff --version 版本 --evidence 归档交接.json` 补录已有依据。[跨集交接与换版复核](docs/workflow-execution-spec.md#跨集交接与换版复核)
 
+### 单镜审片、修画与复盘
+
+在项目根目录运行以下命令，把项目目录、集号、镜号及工单名替换为当前值。审片队列列出前镜实际剪点、原片、修订候选及受影响的后继镜。需要对照时，`--preview` 生成本地 MP4，依次播放原片和修订版，已有前镜会在每版开头播放最后一秒。返回值同时标出源片区间和播放位置。
+
+```bash
+python3 pipeline.py --project-dir 项目目录 --episode E01 review-queue
+python3 pipeline.py --project-dir 项目目录 --episode E01 --repair window produce --shot S05@v01 --open-only '只修第 10 秒后的窗格'
+python3 pipeline.py --project-dir 项目目录 --episode E01 --repair window advance --watch --run-roles
+python3 pipeline.py --project-dir 项目目录 --episode E01 review-queue --shot S05@v01 --preview window
+python3 pipeline.py --project-dir 项目目录 --episode E01 review --shot S05@v01 --decision approve --use-repair window --candidate-sha256 候选哈希 --end-frame 336 --note '已核对修订段、原声与剪点'
+python3 pipeline.py --project-dir 项目目录 --episode E01 episode-report
+```
+
+修画绑定当前待审条次，剪辑师交独立候选。程序比较完整帧时钟、区间外解码像素，以及原音轨和附属轨的包数据。审片员复看修订区域和同帧内应保留的内容。选用后保留原条次、修订依据与实际末帧。已审镜头沿用项目版本约定，先开新版并登记底片。选用原片可传其 `--candidate-sha256`。
+
+动作镜头在分镜中填写 `previs.motion_check`，摄影提供关键姿势或动态预演。导演工单会附一张对照板，列出可用定稿图、已选依赖镜末帧、本镜端帧与姿势，所有格位都可回到对应原件。
+
+`episode-report` 按生成入口列出镜头净扣、预留和待结算项，分别统计签收秒数和锁版精剪时间线中的实际音画帧。历史记录缺少到片时间、定稿或时间线签收时，对应指标留空；人工分钟另列未填停点数。每分钟净积分以当前定稿时长和本集能归属的执行账为口径。
+
+这些入口使用 Python 标准库、FFmpeg 和 ffprobe。审片交付为 JSON、PNG 和可直接播放的 MP4，可离线查看。渲染宫格和对照片需要带 `drawtext` 的 FFmpeg，烧字幕还需要 `subtitles` 和思源黑体 SC 或 Noto Sans CJK SC。可用 `SHORTDRAMA_FFMPEG`、`SHORTDRAMA_FFPROBE` 指定可执行文件，`SHORTDRAMA_SOURCE_HAN_FONT` 指定已安装的思源黑体 SC 字体文件。
+
 ### 只修一句对白
 
 要自动识别单句返修，在简报中另起一行写 `目标对白：店员：客人找你。`。已有定稿校订字幕且沿用原词时，系统也能从底版提取受影响的句子。缺少可定位的定稿原句时，工单标为 `brief_only`，由审片员按原简报回听确认。识别工单给目标范围及两侧各最多一秒的原声上下文，时码沿用成片时钟，校订结果标为局部字幕。总导演先从原声和字幕定位台词，在返修简报中写清角色、原句、目标读法或新句，以及两端应接上的声音。下例的 `48–72` 是底版的零基帧范围，含第 48 帧、不含第 72 帧。默认底版取该集当前定稿，尚在审片的版本可用 `--base-file` 指定。没有替换音时也可先开工单。

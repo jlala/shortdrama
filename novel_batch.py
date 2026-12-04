@@ -193,7 +193,7 @@ def save_quote(directory, state, prepared, observed, amounts, balance):
     core.write_state(directory, state)
 
 
-def submit(directory, project, state, shots, identities, prepared=None):
+def submit(directory, project, state, shots, identities, prepared=None, *, episode_id=None):
     project_id, team_id = project.get("canvas_project_id"), project.get("team_id")
     if not all(isinstance(v, str) and re.fullmatch(r"[0-9]+", v) for v in (project_id, team_id)):
         raise Error("Set the bound decimal-string canvas_project_id and team_id")
@@ -274,6 +274,8 @@ def submit(directory, project, state, shots, identities, prepared=None):
             "schedule_inputs": identities[key], "reserved_credits": str(amounts[node]),
             "quote_credits": str(amounts[node]), "actual_credits": None, "submitted_at": core.timestamp(),
             "authorization_ref": project["generation_authorization"]["approval_ref"]}
+        if episode_id:
+            state["operations"][key]["episode_id"] = episode_id
         if prepared is not None:
             state["operations"][key]["video_node"] = {"key": prepared[key]["key"], "generation": expected[node],
                 "previs_receipt": prepared[key]["previs_receipt"],
@@ -438,6 +440,7 @@ def resume(directory, state, key):
             if target.exists() and core.sha256(target) != info["sha256"]:
                 raise Error("Existing output was modified; preserve it for inspection")
             file.replace(target)
+            rec.setdefault("downloaded_at", core.timestamp())
             rec.update(phase="downloaded", resource_id=assets[0], file=str(target),
                        sha256=info["sha256"], size=info["size"], video_frames=info["video_frames"], duration=info["duration"],
                        audio_codec=info["audio_codec"], playback_review="pending")

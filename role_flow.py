@@ -11,6 +11,7 @@ import image_jobs
 import finecut
 import dialogue_audit as dialogue
 import dialogue_edit
+import shot_edits
 import canvas_assets
 import canvas_video
 import production as media
@@ -91,13 +92,26 @@ def start(directory, project, state, ep, brief, previous=None, *, standalone=Fal
     return {"episode": ep, "brief": str(path)}
 
 
-def start_repair(directory, state, ep, repair, brief, base, start_frame, end_frame, frame_window, replacement=None, *, persist=True):
+def start_repair(directory, state, ep, repair, brief, base, start_frame, end_frame, frame_window, replacement=None, *, persist=True, kind="dialogue_fix", shot=None):
     core.identifier(ep, "episode")
     core.identifier(repair, "repair")
     brief = project_file(directory, brief)
     previous = order(state, ep, repair)
     pinned = state.get("current_final", {}).get(ep)
     final = state.get("finals", {}).get(ep, {}).get(pinned)
+    if kind not in ("dialogue_fix", "picture_fix") or (kind == "picture_fix" and (replacement or not shot)):
+        raise Error("A picture repair needs one shot version and a protected original soundtrack")
+    if shot:
+        _, sheet = core.load_inputs(directory, ep)
+        target = next((s for s in core.batch_shots(sheet) if core.shot_key(s) == shot), None)
+        if not target:
+            raise Error("Choose a shot revision in the episode edit order")
+        if not previous and shot in state.get("reviews", {}):
+            raise Error("This shot was already reviewed; open the repair on a new active shot revision with its base take")
+        original = previous["change"]["base"] if previous else media.local_result(directory, state, target)
+        if base and file_ref(project_file(directory, str(base)))["sha256"] != original["sha256"]:
+            raise Error("Repair base differs from the registered shot candidate")
+        base = original["file"]
     if base is None and not final and not previous:
         raise Error("Choose an existing --base-file or a pinned final for this episode")
     if base is None:
@@ -106,21 +120,24 @@ def start_repair(directory, state, ep, repair, brief, base, start_frame, end_fra
     audio = file_ref(project_file(directory, replacement)) if replacement else None
     if previous:
         change = previous["change"]
-        if (previous["brief"] != str(brief) or change["base"]["file"] != str(path)
+        if (change.get("kind", "dialogue_fix") != kind or change.get("shot") != shot
+                or previous["brief"] != str(brief) or change["base"]["file"] != str(path)
                 or change["frame_range"] != [start_frame, end_frame] or change.get("replacement_audio") != audio):
             raise Error("This repair ID is already bound to another request; use a new repair ID")
         return
     info = media.inspect_media(path, "video", decode=True, count_frames=True)
     if final and str(path) == final["file"] and info["sha256"] != final["sha256"]:
         raise Error("The pinned final file has changed")
-    if (not info["audio_codec"] or not info["video_frames"] or type(start_frame) is not int or type(end_frame) is not int
+    if ((kind == "dialogue_fix" and not info["audio_codec"]) or not info["video_frames"] or type(start_frame) is not int or type(end_frame) is not int
             or not 0 <= start_frame < end_frame <= info["video_frames"]):
-        raise Error("A dialogue repair requires audio and a valid [--start-frame, --end-frame) range")
+        raise Error("A repair requires the appropriate tracks and a valid [--start-frame, --end-frame) range")
     start, length = frame_window(path, start_frame, end_frame)
     change = {"id": repair, "base": {"file": str(path), "sha256": info["sha256"], "frames": info["video_frames"],
                                      "seconds": info["duration"]},
               "frame_range": [start_frame, end_frame], "seconds": [start, start + length],
               "pinned_at_start": pinned, "replacement_audio": audio}
+    if shot:
+        change.update(kind=kind, shot=shot)
     state.setdefault("dialogue_repairs", {}).setdefault(ep, {})[repair] = {
         "brief": str(brief), "change": change, "accepted": {}, "history": []}
     if persist:
@@ -138,7 +155,7 @@ def context(directory, project, state, ep, repair=None):
         for ref in (change["base"], change.get("replacement_audio")):
             if ref and (not Path(ref["file"]).is_file() or core.sha256(Path(ref["file"])) != ref["sha256"]):
                 raise Error("A bound repair input changed: " + ref["file"])
-        return flow, dict(facts, dialogue_fix=change)
+        return flow, {**facts, change.get("kind", "dialogue_fix"): change}
     facts.update(episode_target_seconds=media.episode_target(project), fps=media.planning_fps(project))
     previous = flow.get("previous")
     if previous:
@@ -227,7 +244,7 @@ def task(directory, project, state, ep, repair=None, *, shot_rework=None):
                     receipt_id=upstream[k], note=flow["accepted"][k]["note"]) for k in upstream}
     packet = dict(skill(role), stage="role", task_id=token, inputs=facts, upstream=refs,
                   project_dir=str(directory), repository_root=str(media.ROOT), rework=flow.get("rework", {}).get(role))
-    packet.update(coordinator="总导演", route="dialogue_fix" if repair else "new_episode", selected_skills=list(route(flow)))
+    packet.update(coordinator="总导演", route=flow["change"].get("kind", "dialogue_fix") if repair else "new_episode", selected_skills=list(route(flow)))
     if not repair and flow.get("previous") and role in ("screenwriter","director","art-director","cinematographer"):
         parent = flow["previous"]
         latest = state["current_final"][parent]
@@ -245,6 +262,9 @@ def task(directory, project, state, ep, repair=None, *, shot_rework=None):
     if repair:
         packet["output"] = ("对白剪辑交接 JSON，提交底版摘要、帧范围、替换混音或候选视频和剪辑说明" if role == "film-editor"
                             else "对白审片 JSON，核对目标台词、前后接点和保留画面；未通过退回剪辑师")
+    if packet["route"] == "picture_fix":
+        packet["output"] = ("交 JSON：base_video_sha256、frame_range、video（独立 MP4）及 edit_notes"
+                            if role == "film-editor" else "交修画审片 JSON：picture、seams、sound 三项的状态与证据")
     previous = next((r for r in reversed(flow["history"]) if r["role"] == role), None)
     if previous:
         packet["previous_delivery"] = {"snapshot": previous["snapshot"], "details": previous["details"], "note": previous["note"]}
@@ -383,6 +403,15 @@ def validate(directory, project, state, ep, role, path, graph_check, repair=None
             if data.get("base_video_sha256") != change["base"]["sha256"] or data.get("frame_range") != change["frame_range"]:
                 raise Error("Editing handoff must match the dialogue repair base and frame range")
             required_text(data.get("edit_notes"), "edit_notes")
+            if change.get("kind") == "picture_fix":
+                if data.get("replacement_audio"):
+                    raise Error("Picture repair must preserve the source audio")
+                video = project_file(directory, data.get("video"))
+                details = shot_edits.verify_picture(change, video)
+                ref = file_ref(video)
+                if ref["sha256"] != details["video_sha256"]:
+                    raise Error("Picture candidate changed during verification")
+                return details, [ref]
             if bool(data.get("replacement_audio")) == bool(data.get("video")):
                 raise Error("Supply either a mixed replacement_audio or an edited video candidate")
             source = candidate = None
@@ -439,6 +468,8 @@ def validate(directory, project, state, ep, role, path, graph_check, repair=None
     if not isinstance(checks, dict):
         raise Error("checks must be an object with evidence by area")
     areas = ("line", "seams", "picture") if repair else ("story", "picture", "sound", "continuity", "delivery")
+    if repair and flow["change"].get("kind") == "picture_fix":
+        areas = ("picture", "seams", "sound")
     for area in areas:
         check = checks.get(area)
         if not isinstance(check, dict) or check.get("status") not in ("pass", "fail", "pending"):

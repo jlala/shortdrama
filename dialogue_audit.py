@@ -104,6 +104,8 @@ def settings(project):
 
 
 def request(project, state, ep, repair, flow):
+    if repair and flow["change"].get("kind") == "picture_fix":
+        return None
     edit = flow["accepted"]["film-editor"]["details"]
     names, model = settings(project)
     scope = None

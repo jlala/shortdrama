@@ -285,6 +285,34 @@ def stage(entry, view):
     return "previs_materials" if material["issues"] else "previs_review"
 
 
+def motion_board(directory, ep, shot, material, state):
+    view = material["view"]
+    if not view.get("motion_check"):
+        return None
+    panels = []
+    for aid, refs in view["assets"].items():
+        if refs:
+            panels.append(("asset " + aid, refs[0]))
+    for link in (shot.get("schedule") or {}).get("after", []):
+        review = state.get("reviews", {}).get(link["shot"], {})
+        if review.get("decision") == "approve" and review.get("tail"):
+            panels.append(("cut " + link["shot"], {"file":review["tail"], "sha256":review["tail_sha256"]}))
+    for frame in view["endpoints"]:
+        if frame["usage"] == "firstFrame" and frame.get("image"):
+            panels.append(("firstFrame", frame["image"]))
+    panels.extend(("pose " + str(i), ref) for i, ref in enumerate(view["poses"], 1))
+    for frame in view["endpoints"]:
+        if frame["usage"] == "lastFrame" and frame.get("image"):
+            panels.append(("lastFrame", frame["image"]))
+    if not panels:
+        return None
+    sources = [{"label": label, "file": ref["file"], "sha256": ref["sha256"]} for label, ref in panels]
+    files = [media.verified(ref) for ref in sources]
+    folder = directory / "role-work" / ep / "previs" / "motion-boards"
+    board = cached_media(folder, roles.digest(sources), ".png", lambda p: media.review_grid(files, min(3,len(files)), p))
+    return {"image":board, "cells":sources, "check":view["motion_check"], "motion":material.get("motion")}
+
+
 def packet(directory, episode, state, item):
     ep, key = episode["episode_id"], item["shot"]
     entry = state["role_workflows"][ep]["previs"][key]
@@ -303,6 +331,11 @@ def packet(directory, episode, state, item):
                requested_motion=previous.get("motion_check"),
                output=('JSON {shot,decision:"approve"或"revise"}；需修改分镜或端帧时加 revise_shot:true。note 说明实看依据。'
                        if review else 'JSON {shot,still?,poses?,sketches?,gif?,motion_check?}；交本镜新图或走位草图。'))
+    if review:
+        comparison = motion_board(directory, ep, shot, material, state)
+        if comparison:
+            job["motion_board"] = comparison
+            job["task_id"] = roles.digest([token, comparison])
     job = roles.image_jobs.enrich(state["role_workflows"][ep],job)
     if entry.get("blocked", {}).get("task_id") == job["task_id"]:
         job["blocked"] = entry["blocked"]
