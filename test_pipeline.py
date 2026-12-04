@@ -1,0 +1,396 @@
+import copy
+import io
+import json
+from contextlib import redirect_stdout
+from pathlib import Path
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
+import unittest
+from unittest.mock import patch
+
+import novel_batch
+import pipeline as pipe
+import production as media
+import workflow as core
+
+
+class PipelineTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name).resolve()
+        self.project = {"schema_version": "0.2", "project_id": "test", "episode_target_seconds": 2,
+                        "generator": "jimeng-novel", "canvas_project_id": "123", "team_id": "0",
+                        "generation_authorization": {"approved": True, "scope": ["*"],
+                        "approval_ref": "test batch", "credit_cap": 8}}
+        shot = core.read_json(media.ROOT / "examples/coffee-morning/shots.json")["shots"][0]
+        self.shots = []
+        for index, name in enumerate(("A", "B", "C"), 1):
+            current = copy.deepcopy(shot)
+            current.update(shot_id=name, novel_node_id=str(index), references=[], audio={}, planned_edit_seconds=1,
+                           video_request={"prompt": name, "modelId": "model", "duration": 4, "resolution": "720p",
+                                          "references": []}, schedule={"assets_ready": True, "after": []})
+            self.shots.append(current)
+        self.shots[1]["schedule"]["after"] = [{"shot": "A@v01", "kind": "state", "check": "hand position"}]
+        self.ep = {"schema_version": "0.2", "project_id": "test", "episode_id": "E01", "shots": self.shots}
+        self.save()
+        self.state = core.load_state(self.root, self.project)
+        self.calls = []
+
+    def save(self):
+        media.write_json(self.root / "project.json", self.project)
+        media.write_json(self.root / "shots.json", self.ep)
+
+    def cli(self, *args):
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(pipe.main(["--project-dir", str(self.root), *args]), 0)
+        return json.loads(output.getvalue())
+
+    def envelope(self, command, items, **fields):
+        return {"context": {"projectId": "123", "teamId": "0", "command": command},
+                "status": "success", "data": dict(items=items, **fields)}
+
+    def platform(self, directory, project_id, team_id, args, partial=False):
+        ids = [args[i + 1] for i, arg in enumerate(args) if arg == "--node-id"]
+        cmd = " ".join(args[:2])
+        self.calls.append((cmd, ids))
+        if cmd == "node list":
+            assert "--node-id" not in args
+            ids = [s["novel_node_id"] for s in self.shots]
+            return self.envelope(cmd, [{"nodeId": n, "type": "video", "state": {"status": "ready"},
+                                        "config": {"generation": self.shots[int(n)-1]["video_request"]}} for n in ids])
+        if cmd == "credit estimate":
+            return self.envelope(cmd, [{"nodeId": n, "type": "video", "modelId": "model",
+                                       "estimatedCredits": 4, "priceStatus": "available"} for n in ids],
+                                 unknownCount=0, total=4*len(ids), balance=20)
+        if cmd == "node run":
+            disk = core.load_state(self.root, self.project)
+            self.assertEqual(sum(core.credits(r["reserved_credits"]) for r in disk["operations"].values()), 4*len(ids))
+            return self.envelope(cmd, [{"nodeId": n, "threadId": "t"+n, "runId": "r"+n} for n in ids])
+        raise AssertionError(cmd)
+
+    def test_plans_only_explicit_independent_shots_and_validates_graph(self):
+        self.ep["edit_order"] = ["B@v01", "C@v01", "A@v01"]
+        self.save()
+        self.assertEqual(self.cli("plan")["ready"], ["C@v01", "A@v01"])
+        self.assertFalse((self.root / "state.json").exists())
+        self.shots[1]["schedule"]["after"][0]["shot"] = "A@old"
+        self.assertIn("A@old", pipe.build_plan(self.root, self.project, self.ep, self.state)["items"][0]["reasons"][0])
+        self.shots[1]["schedule"]["after"][0]["shot"] = "A@v01"
+        self.shots[0]["schedule"]["after"] = [{"shot": "B@v01", "kind": "frame", "check": "pose"}]
+        with self.assertRaisesRegex(core.WorkflowError, "Cyclic"):
+            pipe.build_plan(self.root, self.project, self.ep, self.state)
+        del self.shots[0]["schedule"]
+        self.assertNotIn("A@v01", pipe.build_plan(self.root, self.project, self.ep, self.state)["ready"])
+
+    def test_missing_cli_dependency_reports_repair_on_partial_calls(self):
+        payload = {"status":"error", "error":{"code":"DEPENDENCY_MISSING"}}
+        with patch("novel_batch.subprocess.run") as run:
+            run.return_value.stdout = json.dumps(payload)
+            run.return_value.returncode = 1
+            with self.assertRaisesRegex(core.WorkflowError, "DEPENDENCY_MISSING.*JIMENG_NOVEL_NODE"):
+                novel_batch.invoke(self.root, ["node", "run"], partial=True)
+            run.assert_called_once()
+
+    def test_audit_credits_pages_in_original_space_without_touching_the_ledger(self):
+        key = "A@v01"
+        self.state["operations"][key] = {"generator":"jimeng-novel", "project_id":"123", "team_id":"8",
+                "thread_id":"t", "generation_id":"r", "submitted_at":"2026-12-01T18:00:00+00:00",
+                "reserved_credits":"7", "actual_credits":None}
+        core.write_state(self.root, self.state)
+        saved = (self.root / "state.json").read_bytes()
+        row = {"projectId":"123", "threadId":"t", "runId":"r", "status":"deducted",
+               "preDeducted":0, "deducted":7, "returned":0}
+
+        def page(items, more=False):
+            return {"context":{"command":"credit runs", "projectId":None, "teamId":"8"},
+                    "status":"success", "data":{"items":items, "hasMore":more, "team_id":"8",
+                                               "nextCursor":"p2" if more else None}}
+
+        with patch("novel_batch.invoke", side_effect=[page([dict(row, projectId="555")],True),
+                                                     page([row])]) as cli:
+            report = self.cli("audit-credits", "--shot", key)
+            self.assertEqual(report["status"], "found")
+            self.assertEqual(report["billing"]["deducted"], "7")
+            self.assertEqual(report["date"], "2026-12-02")
+            self.assertEqual(cli.call_args.args[1][-4:], ["--cursor","p2","--team-id","8"])
+        with patch("novel_batch.invoke", return_value=page([dict(row,threadId="other")])):
+            self.assertEqual(self.cli("audit-credits","--shot",key)["status"], "not_found")
+        with patch("novel_batch.invoke", return_value=page([row,row])), self.assertRaisesRegex(core.WorkflowError, "Ambiguous"):
+            novel_batch.audit_credits(self.root, self.state, key)
+        with patch("novel_batch.invoke", return_value=page([],True)), self.assertRaisesRegex(core.WorkflowError, "cursor"):
+            novel_batch.audit_credits(self.root, self.state, key)
+        self.assertEqual((self.root / "state.json").read_bytes(), saved)
+
+    def test_batch_reserves_total_once_and_honors_scope_before_slot_limit(self):
+        self.project["generation_authorization"]["scope"] = ["C@v01"]
+        self.save()
+        with patch("novel_batch.call", side_effect=self.platform):
+            self.assertEqual(self.cli("dispatch", "--max-in-flight", "1")["submitted"], ["C@v01"])
+            self.assertEqual(self.cli("dispatch", "--max-in-flight", "1")["submitted"], [])
+        self.assertEqual([c for c in self.calls if c[0] == "node run"], [("node run", ["3"])])
+
+    def test_insufficient_aggregate_budget_and_unapproved_never_submit(self):
+        self.project["generation_authorization"]["credit_cap"] = 7
+        with patch("novel_batch.call", side_effect=self.platform):
+            with self.assertRaisesRegex(core.WorkflowError, "cap exceeded"):
+                pipe.dispatch(self.root, self.project, self.ep, self.state, 3)
+            self.assertFalse(self.state["operations"])
+            self.project["generation_authorization"]["approved"] = False
+            self.save()
+            self.assertEqual(self.cli("advance")["next_action"], "authorize_ready")
+        self.assertFalse(any(c[0] == "node run" for c in self.calls))
+
+    def test_watch_recovers_other_episode_then_uses_freed_slot_once(self):
+        self.project.update(max_in_flight=1)
+        self.project["generation_authorization"]["scope"] = ["A@v01"]
+        self.ep["edit_order"] = ["A@v01"]
+        self.save()
+        foreign = "OTHER-S01@v03"
+        self.state["operations"][foreign] = {"generator": "jimeng-novel", "phase": "submitted",
+                                             "generation_id": "original", "reserved_credits": "4"}
+        core.write_state(self.root, self.state)
+        polls, submissions = [], []
+
+        def resume(directory, state, key):
+            record = state["operations"][key]
+            polls.append((key, record["generation_id"]))
+            if polls.count((key, record["generation_id"])) > 1 or key != foreign:
+                file = directory / (key + ".mp4")
+                file.write_bytes(b"fixed download response")
+                record.update(phase="downloaded", actual_credits="4", file=str(file), sha256=core.sha256(file))
+                core.write_state(directory, state)
+            return record
+
+        def submit(directory, project, state, shots, identities):
+            self.assertEqual(state["operations"][foreign]["phase"], "downloaded")
+            keys = [core.shot_key(shot) for shot in shots]
+            self.assertEqual(keys, ["A@v01"])
+            submissions.extend(keys)
+            state["operations"][keys[0]] = {"generator": "jimeng-novel", "phase": "submitted", "generation_id": "new",
+                                            "reserved_credits": "4"}
+            core.write_state(directory, state)
+            return {"submitted": keys}
+
+        def poll_interval(_):
+            # Other workers can read and mutate project state between watch ticks.
+            with core.project_lock(self.root):
+                self.assertLess(len(polls), 4)
+
+        with patch("novel_batch.resume", side_effect=resume), patch("novel_batch.submit", side_effect=submit), \
+                patch("pipeline.time.sleep", side_effect=poll_interval) as sleep:
+            result = self.cli("advance", "--watch", "--poll-seconds", "1")
+        self.assertEqual(result["next_action"], "review_shots")
+        self.assertEqual(polls, [(foreign, "original"), (foreign, "original"), ("A@v01", "new")])
+        self.assertEqual(submissions, ["A@v01"])
+        self.assertEqual(sleep.call_count, 2)
+
+    def test_foreign_unknown_submission_requires_original_receipt_instead_of_waiting(self):
+        self.state["operations"]["OTHER@v01"] = {"generator": "jimeng-novel", "phase": "needs_check",
+                                                 "batch_id": "uncertain", "node_id": "8", "reserved_credits": "4"}
+        core.write_state(self.root, self.state)
+        with patch("pipeline.time.sleep", side_effect=AssertionError("unrecoverable wait")), \
+                patch("novel_batch.call", side_effect=AssertionError("unexpected platform call")):
+            with redirect_stdout(io.StringIO()) as out:
+                status = pipe.main(["--project-dir", str(self.root), "advance", "--watch", "--max-in-flight", "1"])
+            self.assertEqual(status, 2)
+            result = json.loads(out.getvalue())
+        self.assertEqual(result["next_action"], "check_original")
+        self.assertEqual(result["errors"][0]["shot"], "OTHER@v01")
+        self.assertEqual(result["capacity_blockers"], ["OTHER@v01"])
+        self.assertEqual(core.load_state(self.root, self.project)["operations"]["OTHER@v01"]["reserved_credits"], "4")
+
+    def test_foreign_capacity_poll_uses_original_provider_and_requires_ready_authorized_work(self):
+        key = "OLD@v02"
+        self.state["operations"][key] = {"generator": "kling", "phase": "submitted", "generation_id": "k-1",
+                                         "reserved_credits": "4"}
+        core.write_state(self.root, self.state)
+        with patch("workflow.execute_step", return_value={"phase": "submitted"}) as step:
+            result = self.cli("advance", "--max-in-flight", "1")
+            self.assertEqual((result["next_action"], result["capacity_blockers"]), ("poll", [key]))
+            command, _, origin, state, shot = step.call_args.args
+            self.assertEqual((command, origin["generator"], core.shot_key(shot)), ("resume", "kling", key))
+            self.assertEqual(state["operations"][key]["generation_id"], "k-1")
+            self.project["generation_authorization"]["approved"] = False
+            self.save()
+            self.assertEqual(self.cli("advance", "--max-in-flight", "1")["next_action"], "authorize_ready")
+            step.assert_called_once()
+
+    def test_watch_waits_for_the_project_lock_and_reads_updated_authorization(self):
+        attempted = Event()
+        flock = core.fcntl.flock
+
+        def observed_flock(fd, flags):
+            if flags & core.fcntl.LOCK_EX:
+                attempted.set()
+                self.assertFalse(flags & core.fcntl.LOCK_NB)
+            return flock(fd, flags)
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with core.project_lock(self.root):
+                with patch("workflow.fcntl.flock", side_effect=observed_flock):
+                    pending = pool.submit(self.cli, "advance", "--watch")
+                    self.assertTrue(attempted.wait(5))
+                    self.project["generation_authorization"]["approved"] = False
+                    self.save()
+            self.assertEqual(pending.result(timeout=5)["next_action"], "authorize_ready")
+
+    def test_active_shot_outside_edit_order_counts_as_blocker_and_is_polled_once(self):
+        self.ep["edit_order"] = ["C@v01"]
+        self.save()
+        self.state["operations"]["A@v01"] = {"generator": "jimeng-novel", "phase": "submitted",
+                                              "generation_id": "old-run", "reserved_credits": "4"}
+        core.write_state(self.root, self.state)
+        with patch("novel_batch.resume", return_value={"phase": "submitted"}) as resume:
+            result = self.cli("advance", "--max-in-flight", "1")
+        self.assertEqual(result["next_action"], "poll")
+        self.assertEqual(result["capacity_blockers"], ["A@v01"])
+        resume.assert_called_once()
+
+    def test_partial_acceptance_restart_and_late_original_receipt(self):
+        def partial(directory, project, team, args, **kwargs):
+            payload = self.platform(directory, project, team, args, **kwargs)
+            if args[:2] == ["node", "run"]:
+                payload["data"]["items"].pop()
+            return payload
+        with patch("novel_batch.call", side_effect=partial):
+            result = pipe.dispatch(self.root, self.project, self.ep, self.state, 2)
+        self.assertEqual(result["submitted"], ["A@v01"])
+        original = core.load_state(self.root, self.project)
+        self.assertEqual(original["operations"]["C@v01"]["phase"], "needs_check")
+        self.assertEqual(original["operations"]["C@v01"]["reserved_credits"], "4")
+        with patch("novel_batch.call", side_effect=AssertionError("duplicate network call")):
+            self.assertEqual(pipe.dispatch(self.root, self.project, self.ep, original, 2)["submitted"], [])
+        response = self.envelope("node run", [{"nodeId":"3", "threadId":"t3", "runId":"r3"}])
+        novel_batch.attach_receipt(self.root, original, result["batch_id"], response)
+        novel_batch.attach_receipt(self.root, original, result["batch_id"], response)
+        self.assertEqual(original["operations"]["C@v01"]["generation_id"], "r3")
+        self.assertEqual(len(original["operations"]), 2)
+        with self.assertRaisesRegex(core.WorkflowError, "no original run ID"):
+            novel_batch.reconcile_unsent(self.root, original, "C@v01", "checked")
+
+    def test_lost_response_keeps_occupancy_and_node_drift_prevents_a_new_run(self):
+        def timeout(directory, project, team, args, **kwargs):
+            if args[:2] == ["node", "run"]:
+                raise core.WorkflowError("timeout")
+            return self.platform(directory, project, team, args, **kwargs)
+        with patch("novel_batch.call", side_effect=timeout), self.assertRaisesRegex(core.WorkflowError, "timeout"):
+            pipe.dispatch(self.root, self.project, self.ep, self.state, 2)
+        stored = core.load_state(self.root, self.project)
+        self.assertEqual(set(r["phase"] for r in stored["operations"].values()), {"submitting"})
+        with patch("novel_batch.call", side_effect=AssertionError("must check original")):
+            self.assertEqual(len(pipe.recover(self.root, self.project, stored)["errors"]), 2)
+        row = {"nodeId":"1", "state":{"runId":"another","threadId":"t"}}
+        stored["operations"]["A@v01"].update(generation_id="old",thread_id="t")
+        with patch("novel_batch.call", return_value=self.envelope("node list", [row])):
+            with self.assertRaisesRegex(core.WorkflowError, "another run"):
+                novel_batch.resume(self.root, stored, "A@v01")
+        with patch("novel_batch.call", side_effect=self.platform):
+            result = novel_batch.reconcile_unsent(self.root, stored, "C@v01", "checked account history and charges")
+        self.assertEqual(result["released_credits"], "4")
+        self.assertNotIn("C@v01", stored["operations"])
+        self.assertEqual(stored["unsent_history"][0]["operation"]["node_id"], "3")
+
+    def test_full_local_entry_points_review_dependency_render_and_pin(self):
+        try:
+            ffmpeg = media.tool("ffmpeg")
+            media.tool("ffprobe")
+        except core.WorkflowError as exc:
+            self.skipTest(str(exc))
+        script = self.root / "episode.md"
+        script.write_text("## [1] 门前\n分镜节拍：1 开门｜1 停步\n", encoding="utf-8")
+        first = self.cli("--episode", "E02", "prepare", "--script", "episode.md")
+        self.assertEqual(first, self.cli("--episode", "E02", "prepare", "--script", "episode.md"))
+        path = Path(first["file"])
+        sheet = core.read_json(path)
+        for original, shot in zip(self.shots, sheet["shots"]):
+            planned = shot["shot_id"]
+            shot.update(copy.deepcopy(original), shot_id=planned)
+        first, second = sheet["shots"]
+        firstkey = core.shot_key(first)
+        second["schedule"]["after"] = [{"shot":firstkey,"kind":"frame","check":"选用帧"}]
+        media.write_json(path, sheet)
+        src = self.root / "candidate.mp4"
+        pattern = ("color=black:s=96x64:r=24:d=1,"
+                   "drawbox=color=red:t=fill:enable='eq(n,12)',drawbox=color=lime:t=fill:enable='eq(n,15)'")
+        media.execute([ffmpeg, "-v", "error", "-f", "lavfi", "-i", pattern, "-f", "lavfi", "-i",
+                       "sine=frequency=600:duration=1", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", str(src)])
+        def import_clip(shot):
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(media.main(["--project-dir",str(self.root),"--episode","E02","import",
+                    "--kind","video","--source","test candidate","--file",str(src),"--shot",shot["shot_id"]]),0)
+        import_clip(first)
+        a = self.cli("--episode","E02","review","--shot",firstkey,"--decision","approve","--note","played",
+                     "--start-frame","1","--end-frame","13")
+        self.assertEqual(self.cli("--episode","E02","plan")["ready"], [])
+        second["references"] = [{"file":a["tail"]}]
+        media.write_json(path,sheet)
+        self.assertEqual(self.cli("--episode","E02","plan")["ready"], [core.shot_key(second)])
+        import_clip(second)
+        self.cli("--episode","E02","review","--shot",core.shot_key(second),"--decision","approve","--note","matched",
+                 "--start-frame","4","--end-frame","16")
+        result = self.cli("--episode","E02","advance","--size","96x64")
+        self.assertEqual(result["next_action"],"review_episode")
+        delivery = Path(result["delivery"]["directory"])
+        info = media.inspect_export(delivery/"video.mp4", exact_duration=1, expected_frames=24)
+        self.assertTrue(info["passed_checks"], info["problems"])
+        import subprocess
+        samples = subprocess.check_output([ffmpeg, "-v", "error", "-i", str(delivery/"video.mp4"), "-an",
+                                           "-vf", "scale=1:1,format=rgb24", "-f", "rawvideo", "-"])
+        self.assertEqual([i for i in range(24) if samples[3*i] > 200], [11, 20])
+        self.assertEqual([i for i in range(24) if samples[3*i+1] > 200], [23])
+        self.assertEqual(core.read_json(delivery/"shots.json")["shots"][0]["approved_source"]["start_frame"], 1)
+        self.assertTrue(self.cli("--episode","E02","advance","--size","96x64")["delivery"]["reused"])
+        self.cli("--episode","E02","pin-final","--file",str(delivery/"video.mp4"),"--version","v01","--note","approved")
+        self.assertEqual(self.cli("overview")["finals"]["E02"]["last_frame"], 23)
+        self.shots[0]["schedule"]["from_final"] = {"episode": "E02", "version": "v01", "kind": "state",
+                                                   "check": "carry outfit"}
+        self.save()
+        self.assertIn("A@v01", self.cli("plan")["ready"])
+        self.cli("--episode","E02","pin-final","--file",str(delivery/"video.mp4"),"--version","v02","--note","new cut")
+        self.assertNotIn("A@v01", self.cli("plan")["ready"])
+        self.assertEqual(core.read_json(self.root/"shots.json")["episode_id"], "E01")
+        first["action"] = "changed upstream"
+        media.write_json(path,sheet)
+        plan = self.cli("--episode","E02","plan")
+        self.assertEqual([i["status"] for i in plan["items"]], ["recheck","waiting"])
+
+    def test_native_settlement_keeps_reserve_until_final_refund_and_ignores_repeats(self):
+        with patch("novel_batch.call", side_effect=self.platform):
+            pipe.dispatch(self.root, self.project, self.ep, self.state, 1)
+        node = {"nodeId": "1", "state": {"runId": "r1", "threadId": "t1"}}
+        task = {"nodeId": "1", "runId": "r1", "threadId": "t1", "status": "failed", "credits": {}}
+
+        def reply(directory, project, team, args):
+            row = node if args[:2] == ["node", "list"] else task
+            return self.envelope(" ".join(args[:2]), [row])
+
+        with patch("novel_batch.call", side_effect=reply):
+            first = pipe.recover(self.root, self.project, self.state)
+            self.assertEqual(first["items"][0]["phase"], "failed")
+            self.assertTrue(self.state["operations"]["A@v01"]["settlement_pending"])
+            task["credits"] = {"settlementStatus": 4, "deducted": 4, "returned": 4}
+            self.assertFalse(pipe.recover(self.root, self.project, self.state)["errors"])
+            self.assertEqual(pipe.recover(self.root, self.project, self.state)["items"], [])
+        totals = pipe.overview(self.root, self.project, self.state)["cost_by_generator"]["jimeng-novel"]
+        self.assertEqual(totals, {"settled": "0", "reserved": "0", "unresolved": []})
+
+    def test_frame_derivation_requires_both_hashes_and_an_explanation(self):
+        shot = {"references": [{"file": "crop.png"}]}
+        link = {"derivation": {"source_sha256": "tail", "file_sha256": "crop", "note": "same-side crop"}}
+        self.assertTrue(pipe.matches_frame(shot, link, "tail", lambda path: "crop"))
+        self.assertFalse(pipe.matches_frame(shot, link, "new-tail", lambda path: "crop"))
+        self.assertFalse(pipe.matches_frame(shot, link, "tail", lambda path: "different-image"))
+        self.assertFalse(pipe.matches_frame(shot, link, "tail", lambda path: None))
+
+    def test_frame_window_uses_real_timestamps_with_variable_rate_and_offset(self):
+        probe = {"format": {"start_time": "1"}, "streams": [{"time_base": "1/1000", "start_pts": 1000, "duration_ts": 200}],
+                 "frames": [{"best_effort_timestamp": t} for t in (1000, 1040, 1120)]}
+        with patch("production.probe_json", return_value=probe):
+            self.assertEqual(pipe.frame_window(Path("clip"), 1, 3), (0.04, 0.16))
+            self.assertEqual(pipe.frame_window(Path("clip"), 0, 2), (0.0, 0.12))
+
+
+if __name__ == "__main__":
+    unittest.main()

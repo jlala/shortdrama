@@ -104,27 +104,39 @@ class WorkflowTests(unittest.TestCase):
         shot, state, record = self.saved_run()
         calls = []
 
-        def response(directory, args):
+        def response(command, **kwargs):
+            args = command[4:]
             calls.append(args)
             if args[:2] == ["node", "confirm"]:
-                return {"creditConfirmationToken": "ephemeral-test-token", "creditCeiling": 3}
-            persisted = workflow.read_json(directory / "state.json")
+                data = {"creditConfirmationToken": "ephemeral-test-token", "creditCeiling": 3}
+                payload = {"schemaVersion": "2", "ok": True, "data": data}
+                return Mock(returncode=0, stdout=json.dumps(payload), stderr="")
+            persisted = workflow.read_json(self.directory / "state.json")
             stored = persisted["operations"][workflow.shot_key(shot)]
             self.assertEqual(stored["phase"], "submitting")
             self.assertEqual(stored["submit_id"], args[args.index("--submit-id") + 1])
             self.assertEqual(stored["reserved_credits"], "3")
-            raise workflow.WorkflowError("Lost submission response")
+            payload = {"schemaVersion": "2", "ok": False, "error": {"code": 20089,
+                "diagnostics": [{"detail": "https://example.invalid/?token=private"}]},
+                "meta": {"requestId": "request-test"}}
+            return Mock(returncode=1, stdout="", stderr=json.dumps(payload))
 
-        with patch("workflow.quote_shot", return_value=record), patch("workflow.call_cli", side_effect=response):
-            with self.assertRaises(workflow.WorkflowError):
+        with patch("workflow.quote_shot", return_value=record), \
+                patch("workflow.cli_path", return_value="dreamina-canvas"), \
+                patch("workflow.subprocess.run", side_effect=response):
+            with self.assertRaisesRegex(workflow.WorkflowError, "20089.*original operation.*request-test") as error:
                 workflow.run_shot(self.directory, self.project, state, shot)
             original_id = record["submit_id"]
             self.assertEqual(record["phase"], "needs_check")
             with self.assertRaises(workflow.WorkflowError):
                 workflow.run_shot(self.directory, self.project, state, shot)
+        self.assertNotIn("token=private", str(error.exception))
         self.assertEqual(sum(args[:2] == ["node", "run"] for args in calls), 1)
-        self.assertEqual(record["submit_id"], original_id)
-        self.assertNotIn("ephemeral-test-token", (self.directory / "state.json").read_text())
+        state_file = self.directory / "state.json"
+        persisted = workflow.read_json(state_file)["operations"][workflow.shot_key(shot)]
+        self.assertEqual((persisted["phase"], persisted["submit_id"], persisted["reserved_credits"]),
+                         ("needs_check", original_id, "3"))
+        self.assertNotIn("ephemeral-test-token", state_file.read_text())
 
     def test_missing_authorization_causes_no_cli_calls(self):
         shot, state, record = self.saved_run()
@@ -147,10 +159,42 @@ class WorkflowTests(unittest.TestCase):
         provider.assert_not_called()
         self.assertNotIn("submit_id", record)
 
+    def test_canvas_resource_ids_follow_public_reference_contract(self):
+        shot = copy.deepcopy(self.shots["shots"][0])
+        for value in ("resource_13", "resource_123-0", "resource_13-12",
+                      "33333333-3333-4333-8333-333333333333"):
+            shot["references"] = [{"resource_id": value}]
+            self.assertEqual(workflow.snapshot(self.directory, shot)["references"], shot["references"])
+        for value in ("resource_0", "resource_01", "resource_1-02", "13", "resource_1/../../other"):
+            with self.subTest(value=value), self.assertRaises(workflow.WorkflowError):
+                workflow.public_resource_id(value)
+        with self.assertRaises(workflow.WorkflowError):
+            workflow.public_uuid("resource_13", "canvas_project_id")
+
+    def test_saving_recovery_checks_nested_identity_and_order_before_any_write(self):
+        shot, state, record = self.saved_run()
+        req = shot["video_request"]
+        req["mode"] = "first_last_frame"
+        shot["references"] = [{"resource_id":"resource_12"}, {"resource_id":"resource_13-0"}]
+        ids = ["node_012345678a", "node_012345678b"]
+        record.update(phase="saving", input=workflow.snapshot(self.directory, shot),
+                      references=[{"node_id": i} for i in ids])
+        settings = dict(mode=req["mode"], model=req["model"], prompt=req["prompt"], ratio=req["ratio"],
+                        resolution=req["resolution"], outputCount=1, durationSeconds=req["duration"],
+                        references=[{"kind":"node","id":i} for i in reversed(ids)])
+        node = {"type":"video", "nodeId":record["node_id"], "upstreamNodeIds":ids, "generation":settings}
+        with patch("workflow.ensure_logged_in"), patch("workflow.call_cli") as cli:
+            cli.return_value = {"nodes":[{"result":"FOUND","node":node}]}
+            with self.assertRaisesRegex(workflow.WorkflowError, "ordered references"):
+                workflow.save_shot(self.directory, self.project, state, shot)
+            settings["references"].reverse()
+            self.assertEqual(workflow.save_shot(self.directory, self.project, state, shot)["phase"], "saved")
+            self.assertEqual([c.args[1][:2] for c in cli.call_args_list], [["node","show"]] * 2)
+
     def test_download_retry_queries_original_id_without_running(self):
         shot, state, record = self.saved_run()
         record.update(phase="submitted", submit_id="22222222-2222-4222-8222-222222222222", reserved_credits="3")
-        resource_id = "33333333-3333-4333-8333-333333333333"
+        resource_id = "resource_1245-0"
         calls = []
         downloads = 0
 

@@ -1,18 +1,251 @@
-# AI短剧/漫剧本地工作流
+# AI 短剧与漫剧自动化生产工作流
 
 现在可以不依赖即梦会员完成：分镜与提示词导出 → 图片/视频/音轨导入 → 临时旁白 → 静态预演或多镜头粗剪 → 字幕与内部审阅包。剧本和分镜由创作者/Agent设计，程序负责检查、执行和记录。
 
-## 作品入口
+## 项目级生产入口
 
-本机制作项目各自维护作品首页和分集索引，用于查找当前审片、已选版本及历史记录。仓库协作约定说明了本地作品目录和提交范围。[仓库协作约定](AGENTS.md#仓库结构与职责)
+### 一句话开工
+
+在已有 `project.json` 的作品目录上使用 `produce`。它把原话保存为简报，确定集号和工单类型，再由总导演按工单持续运行。先查看工单可加 `--open-only`。
+
+```bash
+python3 pipeline.py --project-dir 项目目录 produce --brief-output '承接第五集，做第六集，沿用已有分集稿。'
+python3 pipeline.py --project-dir 项目目录 produce '只把第六集的台词“等一等”改成“请留步”'
+python3 pipeline.py --project-dir 项目目录 produce '继续第六集'
+```
+
+“下一集”取最近已锁定集的下一编号，角色单会收到上集交接和已有剧本候选的位置。明确集号和常见请求在本机解析；其他措辞交总导演判断。相同请求在同一集复用原单，已有整集工作可说“继续”。对白局修沿用原有的剪辑、审片两步，优先用绑定底片的校订字幕定位原句，缺少校订字幕时从实片原声定位。重句或范围含混返回 `needs_input` 与可用时码；可在请求中指定“第48至72帧”或“2.0到3.0秒”，起止区间右端不含。已有替换混音可加 `--replacement-audio`，使用其他底片可加 `--base-file`。
+
+`produce` 与 `advance --watch --run-roles` 都会在整集退修后自动跟进责任角色，再把候选送回审片。通过后停在创作者确认。默认每次最多自动跟进三轮整集退修，可用 `--max-reworks N` 调整；相同候选再次收到相同问题时提前交回原工单。原任务受理不确定、素材缺项与超出已有授权时，返回相应核对项。
+
+自动推进返回缺项、待授权、待锁版或返修需核对时，`overview.production_stops` 按集和局修工单列出原因。多次查看同一停点沿用同一编号。实际人工用时可选填，例如 `work-log --stop 1 --minutes 8 --note "回听原声并补入核准混音"`；未登记的工时保留为空。
+
+### 六个角色如何接一集
+
+**一个总导演 Agent 持有项目上下文，按工作范围加载角色 Skill。** 开新集时，工单走编剧、导演、美术、摄影分镜、剪辑、审片的完整流程，拍摄期间也会调用审片员放行单镜。已有成片只修一句对白时，总导演另开局部工单，只加载剪辑和审片。每张角色工单都列出本次范围 `route` 及参与角色 `selected_skills`。
+
+| 角色 Skill | 接收 | 交付和验收 |
+|---|---|---|
+| [编剧](.agents/skills/screenwriter/SKILL.md) | 简报、原作或设定、时长、指定的前集定稿 | 带场次和分镜节拍的剧本。检查人物动机、因果、对白归属和排演总帧数 |
+| [导演](.agents/skills/director/SKILL.md) | 分集剧本、时间预算、前情 | 逐场导演台本。每场说明观看目的、走位、声音和承接，覆盖剧本中的所有场次 |
+| [美术指导](.agents/skills/art-director/SKILL.md) | 剧本、导演台本、已有定稿资产 | 角色、空景、道具和画风的版本清单及实际参考图。程序解码图片，角色核对造型、机位与空间 |
+| [摄影分镜](.agents/skills/cinematographer/SKILL.md) | 剧本、导演台本、已验美术版本 | 可执行镜头表。逐镜检查景别、动作、提示词、计划时长、资产键、验收点及生成依赖 |
+| [剪辑师](.agents/skills/film-editor/SKILL.md) | 已审镜头和源帧段、合成审片包 | 候选 MP4、SRT、时间线和剪辑说明。核对来源、源帧范围、声音及实际导出 |
+| [审片员](.agents/skills/quality-reviewer/SKILL.md) | 单镜实片及相邻剪点，或剪辑师的整集候选 | 单镜按帧段通过或退回；整集按剧情、画面、声音、连续性和交付五项记录证据。需返修时写明位置、问题、修法及负责角色 |
+
+复制示例到新目录即可查看第一张工单。咖啡示例使用 6 秒，其他作品沿用自己的时长配置。
+
+```bash
+mkdir -p runs/coffee-roles
+cp examples/coffee-morning/{project.json,brief.md,episode.md} runs/coffee-roles/
+python3 pipeline.py --project-dir runs/coffee-roles --episode E01 role-start --brief brief.md
+python3 pipeline.py --project-dir runs/coffee-roles --episode E01 role-task
+```
+
+`role-task` 给出实际 Skill 全文、上游文件、验收要求和本次 `task_id`。已有剧本也可作为首份交付。以下命令中的 `TASK_ID` 用当前工单返回值替换，每次交接后用 `advance` 取得下一步。
+
+```bash
+python3 pipeline.py --project-dir runs/coffee-roles --episode E01 role-submit screenwriter \
+  --task-id TASK_ID --file episode.md --note "两场均有可见动作，已核对六秒排演预算"
+python3 pipeline.py --project-dir runs/coffee-roles --episode E01 advance
+```
+
+在当前对话中，总导演可以直接读取 `role-task` 并提交结果。终端的 `role-run` 每张工单使用独立的 Codex 上下文，载入当前 Skill、简报、定稿版本和返修意见。较大的上集交接、资产映射与候选清单按字段保存为可核对 SHA-256 的完整 JSON。项目锁保护制作记录，单独的总导演锁串行化模型回合。`advance --run-roles` 依工单逐步执行；已下载候选按镜头版本审片，整集退修自动回到责任角色。模型使用计入本机 Codex 账户。可配合 `--watch` 等待已授权的平台任务。模型以只读文件沙箱返回交付物或具体缺项，主进程核对版本后执行和登记。
+
+桌面启动制作可用 `produce --brief-output '制作下一集，沿用已有分集稿。'`。已有工单用 `--episode E01 advance --watch --run-roles --brief-output` 接续。等待与平台轮询在本地进程中运行。`plan --brief-output` 和 `role-task --brief-output` 可单独查看进度；结果含当前镜号、阻塞原因（如有）及完整 JSON 的文件路径和哈希。查看新集时可在简短的新对话用集号接续；创作者的选版与修改意见应随对应工单落盘。
+
+用 `python3 pipeline.py --project-dir 项目目录 --episode E01 usage` 查看升级后终端角色调用的输入、缓存输入和输出量。结果列出有计数的回合数；桌面对话和图像服务未单列的用量需另行核对。
+
+角色报告缺项时，`role-task` 和 `advance` 会在同一张工单上显示已保存的原因、角色和报告时间。自动推进遇到这张工单会停在 `role_blocked`。补齐材料后可用 `role-run` 重试，也可以直接提交已完成的交付物；输入换版会产生新的工单号。
+
+连续编号的新集开工时自动接收紧邻上一集的定稿交接单，也可用 `--from-episode E0005` 明确指定来源。上游剧本、图片、镜头表或候选发生变化时，工单会回到受影响的角色。整集退回会把证据交给指定角色；通过后，创作者用 `pin-final` 确认审过的同一份视频。各角色的版本快照在作品的 `role-work/`，交付记录在 `state.json`。[角色交接执行规格](docs/workflow-execution-spec.md#角色交接)
+
+### 缺图自动制作与签收
+
+美术或摄影发现缺图时，可以在自己的工单先提交 `image_requests`。每张图单独写 `asset`（资产版本或镜头与视图）、`kind`、`prompt` 和项目内参考图路径 `references`。美术可申请角色三视图、无人空景、道具与风格图，摄影可申请正式首尾帧、构图图和预演姿态。自动模式冻结参考图并调用 Codex 内置生图，实际图片复制至 `role-work/集号/images/`，连同来源、提示词、参考版本和文件摘要送回原角色看图。美术签收整份资产清单后同步即梦；拍摄端帧仍须导演预演验收。
+
+生图使用已登录且具备内置生图能力的 Codex CLI。遇到结果不确定，工单保留原编号，重启后优先读回原结果。找回原图时可运行 `image-result --job 工单编号 --file 原图.png --note "找回原生图输出"`；核实原任务没有可用结果后可用 `--retry --note "核对依据"` 再尝试。以上命令前均指定项目目录与集号。即梦视频生成继续使用该项目既有授权和积分预算。
+
+### 美术定稿后同步到即梦
+
+新集在美术指导交付定稿后，自动把每个版本的参考图同步到目标短剧画布。人物主图上角色卡，空景主图上场景卡，道具、画风及补充视图上图片卡。全部选用图回读通过后，摄影工单才给出 `canvas_assets` 和可打开的 `canvas_receipt`。提交镜头表前还会检查画布卡是否被换图。
+
+在作品目录沿用 `.jimeng/config.json` 的画布绑定，或在短剧项目 `project.json` 配置十进制字符串 `canvas_project_id`、`team_id`（个人空间为 `"0"`）。上传与绑卡使用已定稿图片，视频生成沿用原报价和授权。独立本地工作流可设置 `"asset_sync": "local"`，示例项目保持离线。复用已有卡时可在资产项填 `canvas_keys`，按 `files` 顺序列出旧卡的精确 key。
+
+资源处理中可用 `advance --watch` 等待。需要重查时运行 `pipeline.py --project-dir 项目目录 --episode E01 sync-assets`。若网页上改了已确认的卡，先核对差异；需要美术重新定版时，用 `sync-assets --revise "具体修订原因"` 返回美术。已签收的回执保存在 `role-work/集号/canvas-assets/`。[同步与交接规格](docs/workflow-execution-spec.md#定稿视觉资产同步)
+
+### 分镜提交后逐镜预演验收
+
+即梦短剧画布的角色工作流会按 `edit_order` 排 9 格或 18 格审阅板，标出镜号与版本。摄影可在镜头表写 `"previs":{"still":"frames/S01.png","motion_check":"看清放杯后手离开杯沿","poses":["frames/lift.png","frames/touch.png","frames/release.png"]}`。日常静镜可直接用已有静帧。有动作疑点时按计划时长合成 GIF，也可提供已制作的 `previs.gif`。
+
+```bash
+python3 pipeline.py --project-dir 项目目录 --episode E01 advance --watch --run-roles
+```
+
+导演收到宫格、格位、定稿资产、当前正式首尾帧和相关 GIF。通过的镜头进入建节点与报价；需补预演的单镜退给摄影，需改分镜或正式端帧的退修会要求新的镜头版本。接续镜等待前镜实片的选用剪点，独立镜头可先行。已有在途任务按原号恢复。授权仍按原镜头范围与额度检查。
+
+可用 `role-task --shot 镜号@版本` 查看指定待审镜头，手工审阅后用 `role-submit director --task-id 工单号 --file 决定.json --note "可见的动作依据"` 提交。决定 JSON 含 `shot`、`decision`（`approve` 或 `revise`），换分镜或正式端帧时在退修决定加 `"revise_shot":true`。审阅板、动态预演与历史回执保存在 `role-work/集号/previs/`。
+
+### 预演通过后自动建视频节点
+
+短剧画布项目在导演逐镜预演放行后，按就绪的 `shot_id@revision` 建视频节点。工作流回读节点身份、模型、提示词、参数、参考顺序与端帧资源，再取得逐镜报价。未获生成授权也能完成这一步。实际生成沿用项目原有的镜头范围、积分上限、在途占用与并发限制。
+
+普通参考镜头填写 `asset_ids` 和 `video_request`，系统会按已核验的美术回执绑定主图。镜头有正式首尾帧时，可在镜头项这样填写：
+
+```json
+{
+  "asset_ids": ["茶客@v01", "窗@v02"],
+  "references": [
+    {"file": "frames/S01-start.png", "usage": "firstFrame"},
+    {"file": "frames/S01-end.png", "usage": "lastFrame"}
+  ],
+  "video_request": {
+    "modelId": "seedance2.0_fast_vision", "prompt": "杯底放稳后松手。",
+    "duration": 4, "resolution": "720p", "ratio": "9:16", "generateAudio": false
+  },
+  "schedule": {"assets_ready": true, "after": []}
+}
+```
+
+模型与参数按当次实际目录选用。即梦的普通参考模式支持别名，端帧模式按首帧、可选尾帧绑定，端帧所依据的美术版本另存入回执。直接承接已审前镜或前集定稿末帧时，在对应 `frame` 依赖下留空首帧，可单独给目标尾帧。`advance` 会在该剪点通过后绑定实帧；换场的 `state` 依赖只检查已审状态。
+
+```bash
+python3 pipeline.py --project-dir 项目目录 --episode E01 sync-video-nodes
+python3 pipeline.py --project-dir 项目目录 --episode E01 advance
+```
+
+`sync-video-nodes` 可单独续建或刷新报价。回执在 `role-work/集号/video-nodes/`，记录每镜的节点号、实际参数、引用来源和报价。遇到网页配置变更时先核对原卡；需要换版本时可用 `sync-video-nodes --revise "受影响镜号和原因"` 返回摄影。[执行规格](docs/workflow-execution-spec.md#镜头视频节点与报价)
+
+### 即梦出片后自动审片与接续
+
+```bash
+python3 pipeline.py --project-dir 项目目录 --episode E01 advance --watch --run-roles
+```
+
+程序按提交时保存的节点、线程和运行号续查即梦。成功后将实片下载到 `outputs/镜号@版本/`，完整解码、计帧并核对文件哈希，再把候选文件、原任务号、验收点和前镜证据交给审片员。若仅账单待结算，后续按原任务单独查账。`--watch` 单用时会在需要人审片处交回工单。
+
+审片通过填源片零基半开范围。例如保留 `[0,168)` 时，取第 167 帧接后镜。同场 `frame` 依赖按已审剪点放行，`state` 依赖沿用后镜独立首帧。退回会保存具体镜头版本、源片、问题帧段和原因，摄影收到定向返修单。其余独立镜头沿用当前已验镜头表、授权和并发名额继续跑。返修版重新报价，只有覆盖它的授权才允许生成。
+
+### 已审镜头到整集精剪
+
+新集运行 `advance --watch --run-roles` 时，单镜验收完毕先生成粗剪审片包，剪辑师收到包摘要和 `edit_sources` 素材清单。剪辑师按成片顺序提交各段，程序本地渲染候选 MP4、对应 SRT 和时间线，再派给审片员。同一镜头可以剪入多次，每段可以从不同条次取画面和声音。
+
+下面两段先用听者画面配说话人的原声，再切回说话人。镜号和底包摘要取自实际工单。源帧区间含起点、不含终点。
+
+```json
+{
+  "base_manifest_sha256": "工单中的审片包摘要",
+  "edit_notes": "用听者反应承接问话，切回时保留说话人的收音。",
+  "timeline": {
+    "episode_id": "E01",
+    "cuts": [
+      {"video":{"source":"S13@v01","frames":[36,48]}, "audio":{"source":"S14@v02","frames":[12,24]}, "subtitle":"你听见了吗？"},
+      {"video":{"source":"S14@v02","frames":[24,36]}, "audio":"original"}
+    ]
+  }
+}
+```
+
+`audio` 可以填另一条已审来源、`"original"` 或 `"silence"`。独立旁白按源文件采样率填 `samples`。每段字幕用 `subtitle` 指定，省略时该段无字幕。画面按实际源帧时间戳剪取，音画区间需等长到输出帧的精度。审片员可在单镜决定中用 `usable_tracks` 单独签收某段音轨或画面。补登历史条次可执行 `review-track --shot S14@v02 --track audio --start-frame 12 --end-frame 36 --note "已回听问句和收音"`，选用范围只作用于该轨。
+
+手工交给总导演时使用 `role-submit film-editor --task-id 工单号 --file 精剪.json --note "已核对选段"`。要单独重建候选，使用 `pipeline.py --project-dir 项目目录 --episode E01 assemble --timeline 精剪.json`。导出的 `role-work/集号/fine-cuts/` 中保留视频、字幕、逐段音画来源、源帧和成片帧区间及文件摘要，交付的 `timeline.json` 可以直接传回同一命令重建。
+
+### 定剪原声、逐句字幕与对白审片
+
+整集剪辑师交付候选后，程序从这份 MP4 的实际混音提取语音，以本地 Faster Whisper 的词时间戳排逐句 SRT。审片工单的 `dialogue_audit` 给出识别字幕、对照报告和疑点。比对依据来自编剧已经签收的剧本快照，支持场内的 `角色：台词` 和 `**角色**　台词`。出场表、说话人和本集定稿角色资产提供人名，也可在 `project.json` 的 `dialogue_names` 数组补充对白中提到的姓名或称呼。
+
+审片员可先打开 `review.md`，逐行查看定稿原句、识别结果、回听时码和涉及的人名。`heard.srt` 保留识别原文。`dialogue.json` 保存候选与剧本的 SHA-256、每句所用声轨时间、说话人的剧本署名和逐字差异。漏句给相邻原声的回听范围；实际识别不到的台词不会取得虚构的时间码。错词、人名差异、多说的句子及共用一个识别时段的多句对白分别标记。可用 ICU 的 `uconv` 时会统一简繁作比较，导出的原始识别文字照录。
+
+审片员对照原声逐条回复。确认是识别错误时交回听后的文字和实际起止毫秒；原声有误时退回剪辑；确认现场说法可用时记录依据。整集通过会输出独立的校订 SRT，`pin-final` 把它和对应报告登记在同一成片版本。剪辑时间线上原有的字幕可供对照。
+
+```bash
+python3 pipeline.py --project-dir 项目目录 --episode E01 advance --watch --run-roles
+python3 pipeline.py --project-dir 项目目录 --episode E01 dialogue-audit
+# 对已归档的实片和指定定稿剧本单独生成审阅材料
+python3 pipeline.py --project-dir 项目目录 --episode E01 dialogue-audit --file 成片.mp4 --script 剧本.md --name 林青
+```
+
+语音识别默认使用本机已缓存的中文可用 `small` 多语模型及 `.tools/asr-venv/bin/python`。可用 `SHORTDRAMA_ASR_PYTHON` 指向已安装 `faster-whisper` 的 Python，用 `dialogue_asr_model` 配置本地模型目录或已缓存的模型名。缺少识别环境时保留已经交付的候选，补齐后运行 `advance` 可续作。处理发生在本机。[对白审片交付格式](docs/workflow-execution-spec.md#定剪对白审片)
+
+### 本集定稿到下集开工
+
+整集审片员在最终候选上记录人物和道具最后一次可辨的状态及证据帧。创作者执行原有的 `pin-final` 后，系统从这份 MP4 解码实际末帧，冻结成片与定稿美术文件，在 `role-work/集号/handoffs/版本/` 生成可阅读的交接单和 JSON 回执。每项可复用资产列出版本、文件摘要及已有的即梦节点与资源号。未确认的状态列为待核对。对白局修若经核实保留同一底版画面，可继承该底版的视觉交接记录。
+
+```bash
+python3 pipeline.py --project-dir 项目目录 --episode E0005 handoff
+python3 pipeline.py --project-dir 项目目录 --episode E0006 role-start --brief 本集简报.md
+```
+
+`E0006` 默认查找已锁版的 `E0005`，编剧和导演的工单都带 `previous_handoff`。非连续编号可指定 `--from-episode`，独立开集用 `--standalone`。开工后上集换版，已接收的剧本保有开工时的依据。后续角色可对照新版交接；尚未开始创作的空工单跟随新版。
+
+换版时，`pin-final` 和 `overview` 列出受影响的下集和镜头。`plan.handoff_reviews` 区分直接引用旧版与经 `schedule.after` 依赖它的镜头。正常用 `advance --watch --run-roles` 交摄影复核；手动复核可执行以下命令。复核编号取该镜 `references[].token`。
+
+```bash
+python3 pipeline.py --project-dir 项目目录 --episode E0006 review-handoff \
+  --shot S01@v01 --from-episode E0005 --version v29 --token 复核编号 --note "回看新版，店员仍拿着合上的账本"
+```
+
+状态接续按实片证据确认，直接接帧需核对两份实际末帧的 SHA-256。能沿用的镜头保留原选片与报价；接点改变时摄影交新版，仅重审受影响链。历史定稿可用 `handoff --version 版本 --evidence 归档交接.json` 补录已有依据。[跨集交接与换版复核](docs/workflow-execution-spec.md#跨集交接与换版复核)
+
+### 只修一句对白
+
+要自动识别单句返修，在简报中另起一行写 `目标对白：店员：客人找你。`。已有定稿校订字幕且沿用原词时，系统也能从底版提取受影响的句子。缺少可定位的定稿原句时，工单标为 `brief_only`，由审片员按原简报回听确认。识别工单给目标范围及两侧各最多一秒的原声上下文，时码沿用成片时钟，校订结果标为局部字幕。总导演先从原声和字幕定位台词，在返修简报中写清角色、原句、目标读法或新句，以及两端应接上的声音。下例的 `48–72` 是底版的零基帧范围，含第 48 帧、不含第 72 帧。默认底版取该集当前定稿，尚在审片的版本可用 `--base-file` 指定。没有替换音时也可先开工单。
+
+```bash
+python3 pipeline.py --project-dir 项目目录 --episode E01 --repair line-01 role-start \
+  --brief 修音说明.md --start-frame 48 --end-frame 72 --replacement-audio 修好的一句.wav
+python3 pipeline.py --project-dir 项目目录 --episode E01 --repair line-01 advance
+```
+
+剪辑师可以提交目标区间的替换混音，让程序生成新版 MP4，也可以交独立完成的候选。审片员核对目标台词、前后接点和保留画面。退修只回到剪辑；通过后仍由创作者用同一 `--repair line-01` 执行 `pin-final` 选版。每笔返修分别留存底版摘要、区间、候选与验收记录，原集可同时保有自己的制作进度。涉及改剧情、重拍口型或改烧录字幕时，总导演重新界定修改范围。[局部返修交付格式](docs/workflow-execution-spec.md#对白返修工单)
+
+### 排拍与生成
+
+`pipeline.py` 从磁盘读取制作进度。一次 `advance` 会续查本集原任务、计算新就绪镜头、在已有授权内提交，或在全镜通过后合成内部审片包。加 `--watch` 会在平台运行期间轮询，等到需要审片、补材料或核对受理情况时交回控制。进程退出后可用同一命令继续。技术检查、单镜选用和整集定稿各有记录。
+
+本集有已授权的就绪镜头、并发名额被其他集占满时，`advance` 会按原任务号续查占位项。仍在运行时返回 `poll` 和 `capacity_blockers`，列出占位的镜头版本；`--watch` 会继续等待，名额可用后自动提交本集镜头。需要核对受理回执时返回 `check_original`，保留该项预算占用。
+
+| 制作操作 | 命令 | 会得到什么 |
+|---|---|---|
+| 项目交接 | `overview` | 已确认的分集版本、文件和实际末帧，待审包、原任务号、各生成入口的净扣与占用 |
+| 查单镜积分 | `audit-credits --shot E01-SC01-SH001@v01` | 按原空间、画布、线程和运行号查本人账单，列出预扣、扣除与退还。默认查提交日（东八区），可用 `--date YYYY-MM-DD` 改查日期。此查询只读。 |
+| 从剧本开集 | `prepare --script story/E01.md` | 按时长预算生成 `shots/E01.json` 草稿。导演补景别、机位、提示词、素材引用与验收点，登记已就绪资产和接镜依据 |
+| 看排拍顺序 | `plan` | 逐镜列出可拍项、等待对象、在途任务及待复查原因。拍摄顺序可与剪辑顺序不同 |
+| 自动推进 | `advance --watch` | 恢复、排拍、授权内提交、审片交接和合成。也可单独使用 `dispatch`、`resume` 或 `assemble` |
+| 登记实片审阅 | `review --shot E01-SC01-SH001@v01 --decision approve --end-frame 96 --note "已回看动作和收音"` | 绑定实际候选文件、选用帧段及末帧。退回用 `revise` 作决定，再用 `production.py revise` 建新版本 |
+| 锁定整集 | `pin-final --version v01 --file out/final.mp4 --note "创作者已确认"` | 核验并记录成片校验值、实测时长、帧数和末帧图片。新导出的审片包与当前定稿可同时查看 |
+
+以下示例在新运行目录中从一份 6 秒剧本开集。两个参数都放在子命令前，`--project-dir` 指向项目根目录，`--episode` 选该项目的一集。
+
+```bash
+mkdir -p runs/coffee-pipeline
+cp examples/coffee-morning/project.json examples/coffee-morning/episode.md runs/coffee-pipeline/
+python3 pipeline.py --project-dir runs/coffee-pipeline --episode E01 prepare --script episode.md
+python3 pipeline.py --project-dir runs/coffee-pipeline --episode E01 plan
+```
+
+场次和镜头时长来自剧本，`prepare` 输出待完善的拍摄表。独立镜头经素材和预演验收后填 `"schedule": {"assets_ready": true, "after": []}`。接续镜头可以这样写：
+
+```json
+"schedule": {
+  "assets_ready": true,
+  "after": [
+    {"shot": "E01-SC01-SH001@v01", "kind": "frame", "check": "从前镜放稳杯子的实际剪点接入"}
+  ]
+}
+```
+
+`frame` 校验后镜首个本地参考与已审尾帧的 SHA-256。裁切或局修过的首帧需在该依赖填 `derivation`，记录 `source_sha256`、`file_sha256` 及处理说明 `note`。换场只核对持物、朝向等状态时用 `state`。跨集可在 `schedule.from_final` 指定 `episode`、`version`、`kind` 与 `check`。前集定稿替换后，沿用旧引用的镜头会显示待查。稿件与参考文件发生变化时，已审决定绑定到原版本。
+
+本地或网页生成素材通过 `production.py --project-dir 项目 --episode E01 import --kind video --shot 镜号 --revision v01 --file 原片 --source 来源` 导入。审片范围从零开始，入点包含、出点不包含。同一项目的分集共用状态和预算，使用全项目唯一的镜号。`--episode` 适用于三个脚本，省略时镜头表沿用根目录 `shots.json`。[执行与恢复规格](docs/workflow-execution-spec.md#项目级调度与恢复)
 
 ## 通用创作规范
 
 | 文件 | 用途 |
 |---|---|
-| [主需求 v0.7](ai-short-drama-workflow.md) | 创作、分镜、资产及渠道要求 |
+| [主需求 v0.8](ai-short-drama-workflow.md) · [连续分集制作规划](ai-short-drama-workflow.md#production-plan) | 前五集实践、按依赖排拍、并发与恢复、返工和跨集定稿的开发验收 |
 | [短剧剧本创作基本准则 v1.1](docs/短剧剧本创作基本准则-v1.1.md) | 借鉴元曲手法的通用剧作模块；具体题材与制作约束在实际项目中补充 |
-| [短剧分镜方法论](docs/短剧分镜方法论.md) | 从场戏、节拍、戏眼到镜头、平台片段与预演 |
+| [短剧分镜方法论](docs/短剧分镜方法论.md) | 从场戏、节拍、戏眼到镜头、平台片段与预演；包含《促织》护虫场景验证入口 |
 
 ## 制作工具与平台核验
 
@@ -20,8 +253,8 @@
 | --- | --- |
 | [`production.py`](production.py) | 本地导入、分镜导出、预演、粗剪和打包。 |
 | [`workflow.py`](workflow.py) | 按镜头表处理平台适配、预算、提交、恢复和选用。 |
-| 即梦短剧 CLI | 本机命令 `jimeng-novel`，2026-11-10 核验为 **v1.0.3**，配套 Skill 为 `jimeng-drama`。 |
-| 即梦全能画布 CLI | 项目内命令 `.tools/bin/dreamina-canvas`，本机核验为 **v1.3.0**。[命令与检查](#即梦画布-cli当前入口) |
+| 即梦短剧 CLI | 本机命令 `jimeng-novel`，2026-12-04 核验为 **1.0.14**，配套 Skill 为 `jimeng-drama`。[命令与检查](#即梦短剧-cli当前入口) |
+| 即梦全能画布 CLI | 项目内命令 `.tools/bin/dreamina-canvas`，本机核验为 **1.5.1**。[命令与检查](#即梦画布-cli当前入口) |
 
 本地制作工具使用 Python 3.9+ 标准库。媒体处理需要 `ffmpeg` 和 `ffprobe`，macOS 临时旁白使用系统 `say`。
 
@@ -35,7 +268,7 @@
 
 ## 先跑本地咖啡示例
 
-[咖啡完整分镜示例](examples/coffee-morning/shots.json)
+[咖啡完整分镜示例](examples/coffee-morning/shots.json) · [本机咖啡预演](runs/coffee-local/exports/preview-105850e3cd/video.mp4)
 
 示例输入在 `examples/`，本机生成与导出产物在 `runs/`。
 
@@ -56,6 +289,19 @@ python3 production.py --project-dir runs/my-coffee render --mode preview
 `preview`是静态分镜预演，用来验证顺序、时长和音轨。默认输出720×1280、24fps；可用 `--size 1280x720 --fps 24` 改为横屏。保持图片比例并补边，不自动裁切。临时旁白使用系统已安装的Tingting中文音色；这是预演语音，正式表演音轨可以另行导入。
 
 ## 分镜设计与镜头顺序
+
+### 从整集时长推算剧本和分镜
+
+在作品的 `project.json` 设置 `episode_target_seconds` 与 `fps`。例如 90 秒、24 fps。编剧给转折、对白、走位和反应分配相对份量，工具将整集分到场，再把每场分到已设计的镜头，返回全片连续的入出帧与每镜建议的 `planned_edit_seconds`。镜头数量取决于剧本节拍。试改时长可用 `--target-seconds`。
+
+```bash
+python3 production.py --project-dir 项目目录 timing --script story/E01.md
+python3 production.py --project-dir 项目目录 timing --script story/E01.md --target-seconds 75
+```
+
+新剧本可用 `## [2] 进门问话`、`## [3] 得知来意` 给场次分配权重，已有剧本可直接使用从 00:00 开始连续的 `## 00:00–00:16 门前` 场次标题。同一剧本选用一种标题写法。场下可加一行 `分镜节拍：2 推开门｜3 站定问话`，数值均为正整数相对权重。跳过镜头拆分时仅计算该场预算。目标时长以整秒填写，脚本路径相对作品目录。输出为只读 JSON，帧区间左闭右开。导演在读本或有声预演后将选用秒数写入镜头表。`storyboard` 会列出实际排镜总时长与目标相差的帧数。视频生成档位及定稿文件另行核对。
+
+### 导出分镜
 
 Agent先按主需求第6节拆解故事、设计镜头，再填写 `shots.json`。`storyboard`检查必要字段并导出 `storyboard.md/csv`、`prompts.md`、逐镜头 `subtitles.srt` 和输入快照。它不调用大模型，不自动判断故事是否好看或接镜是否合理。
 
@@ -88,6 +334,8 @@ python3 production.py --project-dir runs/my-coffee render --mode rough-cut
 python3 production.py --project-dir runs/my-coffee revise --shot E01-SC01-SH001 --revision v01 --to v02
 python3 production.py --project-dir runs/my-coffee package --render-dir /absolute/path/to/exports/preview-xxxx
 python3 production.py inspect --file /absolute/path/video.mp4
+python3 production.py inspect --file /absolute/path/final.mp4 --exact-duration 60 --expected-frames 1440 \
+  --keep-audio-from /absolute/path/locked-cut.mp4
 python3 production.py audit --kind comic /absolute/path/episode01.mp4 /absolute/path/episode02.mp4
 ```
 
@@ -95,11 +343,13 @@ python3 production.py audit --kind comic /absolute/path/episode01.mp4 /absolute/
 
 `package`导出已验证的MP4、SRT、分镜、提示词、来源与校验清单。所有包均标为内部审阅包；技术检查不等于内容审核通过。已验证视频或字幕、分镜被改动时停止打包。
 
+`inspect`还可验收单集导出，核对实际容器与流结束时间以及解码帧数。最多 60 秒可用 `--max-duration 60`，只修音时可用 `--keep-video-from` 核对底版画面。检查失败返回退出码 2。[最终导出技术验收](docs/workflow-execution-spec.md#最终导出技术验收)
+
 `audit`按用户提供的手册检查**实际文件**：重复文件、文件大小、逐集时长；漫剧首次上传/整剧累计至少1200秒、单集至少30秒。默认制作金额低于30万元，单集不超过600秒；`--high-budget`为30万元及以上，单集须短于1200秒。真人短剧使用 `--kind live`，每集不超过180秒，不套用漫剧20分钟门槛。问题返回退出码2。3GB按保守的3,000,000,000字节检查；正式发布前仍需核对当时的平台规则和材料。
 
 ## 即梦画布 CLI：当前入口
 
-当前独立工具为 `.tools/bin/dreamina-canvas` **1.3.0**（public / cn）。先查实际版本、命令契约、认证与模型目录：
+当前独立工具为 `.tools/bin/dreamina-canvas` **1.5.1**（public / cn）。先查实际版本、命令契约、认证与模型目录：
 
 ```bash
 .tools/bin/dreamina-canvas --version
@@ -107,15 +357,31 @@ python3 production.py audit --kind comic /absolute/path/episode01.mp4 /absolute/
 .tools/bin/dreamina-canvas schema director
 .tools/bin/dreamina-canvas auth status
 .tools/bin/dreamina-canvas auth account
-.tools/bin/dreamina-canvas model list --type video
+.tools/bin/dreamina-canvas model ls --type video
+.tools/bin/dreamina-canvas voice ls --count 5
 ```
 
-操作与恢复要点见[当前 CLI 说明](docs/即梦画布CLI-官方说明摘要.md)，功能覆盖与实测边界见[逐项核验](docs/即梦网页功能与CLI逐项核验-2026-10-31.md)。这些独立 CLI 能力与 `workflow.py` 既有适配代码分别核验，不能仅因二进制升级就推定脚本全部可用。
+2026-12-04 已核对 1.5.1 的命令规格、3D 模型目录，以及 3D 建卡、模型上传和视频翻译的本地参数预检。1.4.2 的历史执行核验覆盖既有节点读回、报价结构及视频编辑 `--dry-run`。可确认报价、按原提交 ID 查询和下载的证据记录在相应版本条目中。[当前 CLI 说明](docs/即梦画布CLI-官方说明摘要.md) · [逐项核验](docs/即梦网页功能与CLI逐项核验-2026-10-31.md)
 
 - 2026-10-31，画布 CLI 1.2.0 核验覆盖素材下载和导演台本地截图、MP4 导出。账户余额查询、单首帧模式及显式模型配音以当前 CLI 说明及核验报告为准。
 - 2026-11-06，项目内画布 CLI 与配套 Skill 升级到 1.3.0（commit `c6a5530a`），通过发行包 SHA256 校验。登录、账户和既有节点读取通过。JSON 响应使用 `schemaVersion: "2"`，新增工作流命令，完整执行兼容性待单独核对。
+- 2026-11-18，画布 CLI 与配套 Skill 升级到 1.4.0（commit `68e27033`）。`workflow.py` 已适配数值错误码，以现有节点实测了读取、报价、按原提交 ID 和原 CLI 状态查询及下载。提交和扣费分支使用模拟回执测试。[新版能力接入](ai-short-drama-workflow.md#108-新版-cli-能力接入)
 
 常规生成按保存节点、实际报价、授权范围内确认运行、原任务查询与下载推进。只读报价不等于批准生成；不因任务超时重复提交。CLI 缺少的网页能力按项目协作约定交由用户操作，再核对结果并继续制作。
+
+## 即梦短剧 CLI：当前入口
+
+`jimeng-novel` **1.0.14** 供短剧目录和分集自动化调用。美术定稿后批量绑定角色、场景和道具图，镜头预演通过后按完整生成配置批量建卡，回读核对首尾帧、参考顺序和报价。`workflow.py` 的画布适配器使用 `dreamina-canvas`。
+
+```bash
+jimeng-novel version
+jimeng-novel status
+jimeng-novel schema get --command 'node create'
+jimeng-novel schema get --command 'node batch'
+jimeng-novel model list --type video
+```
+
+在已绑定画布的短剧目录，用 `jimeng-novel node list --key "<镜头 key>" --config` 回读配置，用 `jimeng-novel credit estimate --key "<镜头 key>"` 查询报价，两项均已在 1.0.11 用既有节点复核。新版可指定 HTTPS 素材直链，并为支持的模型显式设置同步音频。用 `jimeng-novel model describe "<模型 ID>"` 查 `supportsGenerateAudio`，参数与验证范围见[短剧画布工作流](ai-short-drama-workflow.md#108-新版-cli-能力接入)。
 
 ## 可灵 CLI：Kling 4.0 图生视频与全能参考
 
@@ -159,7 +425,7 @@ python3 production.py audit --kind comic /absolute/path/episode01.mp4 /absolute/
 ## 验证
 
 ```bash
-PYTHONDONTWRITEBYTECODE=1 python3 -m unittest -v test_workflow test_production
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -v
 ```
 
 2026-11-01：51项测试，50项通过，1项因本机 FFmpeg 缺少 libass 跳过（字幕烧录）。其中17项为可灵接入测试，9项为即梦 dreamina CLI 接入测试，全部使用固定返回，不调用真实服务。即梦 `user_credit` 返回空账号（user_id 为0）时，`run` 改用用户在网页核对、写入 `generation_authorization.jimeng_balance_override`（credits、checked_at、source）的余额，并扣除此后本项目已提交的积分。

@@ -1,6 +1,33 @@
 # 本机环境检查
 
-## 当前电脑（2026-10-22）
+## 2026-12-04 即梦 CLI 与自动化
+
+| 工具 | 版本与实测 |
+|---|---|
+| 全能画布 | `dreamina-canvas 1.5.1`（`c252fd2a`，macOS arm64）。已核对登录、命令规格及 3D 模型目录，文生 3D、模型上传、视频翻译通过本地 dry-run。已有视频的翻译检查返回 ready，列出 15 个目标语种。 |
+| 短剧创作 | `jimeng-novel 1.0.14`（`fe8087f6`）。已核对登录、配套 Skill、批量建卡的输入规格和官方音色目录。用已有任务的原画布、线程、运行号和空间实查了单镜积分明细。 |
+
+本次批量写入、提交中断与恢复通过模拟回执测试。真实服务的核验采用只读查询；安装包与升级前备份在 `.tools/upgrades/jimeng-2026-12-04.q4C65b/`。
+
+## 2026-11-27 即梦 CLI 更新
+
+| 工具 | 当前安装与验证 |
+|---|---|
+| 即梦画布 | `.tools/bin/dreamina-canvas` **1.5.0**（`c801c438`，macOS arm64，public / cn）。项目内 `.tools/skills/dreamina-canvas-cli/` 的 26 个文件与已校验的官方归档一致。登录、通用及导演台 schema、视频模型目录和 `skill list` 官方预设查询通过。 |
+| 即梦短剧 | `~/.local/bin/jimeng-novel` **1.0.12**（`1ff58bbe`）。Codex、Agents、Claude 的 `jimeng-drama` 都指向同一发行版本。登录、已有画布和图片模型目录读取通过；`canvas shots` 核对到本地帮助，`node tool list` 与已有视频节点的编辑及抽帧报价通过。 |
+
+本轮对新增能力的核验限于帮助、目录和只读报价。画布归组、节点派生和深度动作迁移留待实际制作时按对应步骤验收。
+
+升级日志、旧版二进制和 Skill 备份位于 `.tools/upgrades/jimeng-2026-11-27.kdAPHa/`。旧版本的执行验证保存在下方对应记录。
+
+## 2026-11-25 即梦 CLI 升级与复核
+
+| 工具 | 当前安装与验证 |
+|---|---|
+| 即梦画布 | `.tools/bin/dreamina-canvas` **1.4.2**（`343d951f`，macOS arm64，public / cn）。校验发行包 SHA-256，更新项目内 Skill。登录、画布列表、既有视频节点读回和视频编辑 `--dry-run` 通过。[当前 CLI 说明](即梦画布CLI-官方说明摘要.md) |
+| 即梦短剧 | `~/.local/bin/jimeng-novel` **1.0.11**，同步更新 `jimeng-drama` Skill。登录、短剧画布既有首尾帧节点读回和报价通过。已核对 HTTPS 引用及同步音频契约。[短剧 CLI 入口](../README.md#即梦短剧-cli当前入口) |
+
+## 本机迁移后的历史检查（2026-10-22）
 
 检查日期：2026-10-22，用户时区Asia/Shanghai。目录：`/Users/jiela/jlala/shortdrama`。macOS 15.7.4（arm64）。项目从另一台电脑迁移而来，上下文恢复见[跨电脑对话恢复记录](香虫虫-跨电脑对话恢复记录.md)。
 

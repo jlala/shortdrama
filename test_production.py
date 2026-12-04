@@ -1,6 +1,8 @@
 import copy
 import array
 import csv
+from contextlib import redirect_stdout
+import io
 import json
 import math
 from pathlib import Path
@@ -42,6 +44,38 @@ class ProductionFixture(unittest.TestCase):
 
 
 class ProductionTests(ProductionFixture):
+    def test_timing_scene_and_shot_frames_close_exactly(self):
+        self.project.update(episode_target_seconds=90, fps=25)
+        self.write_inputs()
+        script = "## 00:00–00:16 门前\n分镜节拍：1 落轿｜1 入门\n\n## 00:16–01:30 交文\n"
+        (self.directory / "script.md").write_text(script, encoding="utf-8")
+        output = io.StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(p.main(["--project-dir", str(self.directory), "timing", "--script", "script.md"]), 0)
+        plan = json.loads(output.getvalue())
+        self.assertEqual([s["end_frame"] for s in plan["scenes"]], [400, 2250])
+        self.assertEqual(plan["scenes"][0]["shots"][1]["start_frame"], 200)
+        self.assertEqual(plan["scenes"][1]["shots"], [])
+        short = p.timing_plan(self.project, script, 31)
+        self.assertEqual(short["total_frames"], 775)
+        self.assertEqual(short["scenes"][0]["end_frame"], short["scenes"][0]["shots"][-1]["end_frame"])
+        self.assertEqual(short["scenes"][0]["end_frame"], short["scenes"][1]["start_frame"])
+        board = p.storyboard(self.directory, self.project, self.episode)
+        self.assertEqual(board["planned_minus_target_frames"], -89 * 25)
+
+    def test_timing_accepts_untimed_weights_and_rejects_broken_budgets(self):
+        project = {"episode_target_seconds": 1, "fps": 3}
+        plan = p.timing_plan(project, "## [2] 入门\n分镜节拍：1 推门｜1 进来\n## [1] 回望")
+        self.assertEqual([s["end_frame"] for s in plan["scenes"]], [2, 3])
+        for script in ("## 场1 开头", "## 00:01–00:04 门", "## 00:00–00:10 门\n## 00:09–00:12 路",
+                       "## [1] 门\n分镜节拍：0 停留", "## [1] 门\n## [99] 路",
+                       "## [2] 门\n## 00:00–00:10 路"):
+            with self.subTest(script=script), self.assertRaises(p.Error):
+                p.timing_plan(project, script)
+        for field, value in (("fps", 0), ("episode_target_seconds", False)):
+            with self.subTest(field=field), self.assertRaises(p.Error):
+                p.timing_plan(dict(project, **{field: value}), "## [2] 门")
+
     def test_storyboard_exports_timed_subtitles_and_safe_csv(self):
         second = self.add_shot(2)
         self.shot["planned_edit_seconds"] = 1.5
@@ -140,6 +174,40 @@ class MediaIntegrationTests(ProductionFixture):
         p.execute([self.ffmpeg, "-nostdin", "-v", "error", "-n", "-f", "lavfi", "-i",
                    "color=c=red:s=96x64", "-frames:v", "1", "-update", "1", str(path)])
         return path
+
+    def test_inspect_export_counts_frames_and_checks_copied_tracks(self):
+        source = self.clip("original.mp4", sound=True)
+        captioned = self.directory / "picture edit.mp4"
+        p.execute([self.ffmpeg, "-nostdin", "-v", "error", "-i", str(source),
+                   "-vf", "drawbox=x=4:y=4:w=24:h=16:color=blue:t=fill",
+                   "-c:v", "libx264", "-c:a", "copy", str(captioned)])
+        result = p.inspect_export(captioned, exact_duration=2, expected_frames=30, keep_audio_from=source)
+        self.assertTrue(result["passed_checks"], result["problems"])
+        self.assertEqual(result["checks"]["duration"]["endpoints"], {"container": 2, "video": 2, "audio": 2})
+        self.assertTrue(result["checks"]["audio_copy"]["matches"])
+        failed = p.inspect_export(captioned, max_duration=1.99, expected_frames=31, keep_video_from=source)
+        self.assertFalse(failed["passed_checks"])
+        self.assertFalse(failed["checks"]["video_copy"]["matches"])
+        self.assertTrue(any("container ends at" in reason for reason in failed["problems"]))
+        self.assertTrue(any("Decoded 30 video frames" in reason for reason in failed["problems"]))
+        with redirect_stdout(io.StringIO()) as report:
+            code = p.main(["inspect", "--file", str(captioned), "--expected-frames", "31"])
+        self.assertEqual(code, 2)
+        self.assertFalse(json.loads(report.getvalue())["passed_checks"])
+
+    def test_inspect_export_rejects_an_audio_timing_shift(self):
+        source = self.clip("original.mp4", sound=True)
+        shifted = self.directory / "shifted.mp4"
+        p.execute([self.ffmpeg, "-nostdin", "-v", "error", "-itsoffset", "0.15", "-i", str(source),
+                   "-i", str(source), "-map", "1:v:0", "-map", "0:a:0", "-c", "copy", str(shifted)])
+        source_packets = p.packet_track(source, "audio")[1]
+        shifted_packets = p.packet_track(shifted, "audio")[1]
+        self.assertEqual([packet["data_hash"] for packet in source_packets],
+                         [packet["data_hash"] for packet in shifted_packets])
+        result = p.inspect_export(shifted, keep_audio_from=source, keep_video_from=source)
+        self.assertFalse(result["passed_checks"])
+        self.assertFalse(result["checks"]["audio_copy"]["matches"])
+        self.assertTrue(result["checks"]["video_copy"]["matches"])
 
     def test_review_pack_uses_last_kept_frame_and_labels_unfilmed_reference(self):
         source = self.directory / "two-colors.mp4"

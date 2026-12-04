@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Single-shot workflow for dreamina-canvas 1.3.0, kling-cli 0.2.3 and dreamina 1.4.21.
+"""Single-shot workflow for dreamina-canvas 1.5.1, kling-cli 0.2.3 and dreamina 1.4.21.
 
 project.json selects the platform with "generator": "dreamina" (canvas, default), "kling" or "jimeng"
 (the 即梦 dreamina CLI).
@@ -60,9 +60,22 @@ def identifier(value, field):
         raise WorkflowError("{} must be a nonempty ID using letters, digits, _ or -".format(field))
 
 
-def load_inputs(directory):
+def episode_path(directory, episode_id=None):
+    if episode_id is None:
+        return directory / "shots.json"
+    identifier(episode_id, "episode")
+    return directory / "shots" / (episode_id + ".json")
+
+
+def load_inputs(directory, episode_id=None):
     project = read_json(directory / "project.json")
-    episode = read_json(directory / "shots.json")
+    episode = read_json(episode_path(directory, episode_id))
+    return validate_inputs(project, episode, episode_id)
+
+
+def validate_inputs(project, episode, episode_id=None):
+    if episode_id is not None and episode.get("episode_id") != episode_id:
+        raise WorkflowError("Episode id differs from its shot sheet")
     if project.get("schema_version") != "0.2" or episode.get("schema_version") != "0.2":
         raise WorkflowError("Input schema_version must be 0.2")
     identifier(project.get("project_id"), "project_id")
@@ -125,10 +138,10 @@ def write_state(directory, state):
 
 
 @contextmanager
-def project_lock(directory):
+def project_lock(directory, *, wait=False):
     with (directory / ".workflow.lock").open("a") as stream:
         try:
-            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(stream, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise WorkflowError("Another workflow process is using this project")
         try:
@@ -185,6 +198,38 @@ def cli_path():
     return found
 
 
+CANVAS_EXIT_HINTS = {
+    1: "inspect the original operation before retrying",
+    2: "check the request against the CLI schema",
+    10: "check the credit confirmation",
+    11: "restore login before checking the original operation",
+    13: "inspect the policy restriction",
+    20: "check the original operation for its latest state",
+}
+
+
+def canvas_failure(returncode, payload):
+    error = payload.get("error")
+    error = error if isinstance(error, dict) else {}
+    meta = payload.get("meta")
+    meta = meta if isinstance(meta, dict) else {}
+    # Only expose structured identifiers. Diagnostics can echo inputs or signed URLs.
+    fields = {
+        "code": error.get("code"), "reason": error.get("reason"), "action": error.get("requiredAction"),
+        "request": meta.get("requestId") or error.get("requestId"),
+    }
+    fields = {key: value for key, value in fields.items()
+              if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", value)}
+    request = fields.get("request", "unknown")
+    code = error.get("code")
+    if payload["schemaVersion"] == "2" and type(code) is int:
+        hint = CANVAS_EXIT_HINTS.get(returncode, "inspect the CLI error")
+        return WorkflowError("CLI {}: {} ({}, request: {})".format(returncode, code, hint, request))
+    return WorkflowError("CLI {}: {} (reason: {}, action: {}, request: {})".format(returncode,
+        code if type(code) is int else fields.get("code", "unknown"),
+        fields.get("reason", "unknown"), fields.get("action", "inspect"), request))
+
+
 def call_cli(directory, arguments):
     environment = os.environ.copy()
     journal = directory / ".cli-state"
@@ -195,16 +240,13 @@ def call_cli(directory, arguments):
             capture_output=True, text=True, env=environment, timeout=60)
         # The CLI can write JSON failure envelopes to stderr.
         payload = json.loads(result.stdout.strip() or result.stderr.strip())
-    except (subprocess.TimeoutExpired, ValueError) as exc:
-        raise WorkflowError("CLI response unavailable; inspect the original IDs before retrying: " + type(exc).__name__)
+    except (subprocess.TimeoutExpired, OSError, ValueError) as exc:
+        raise WorkflowError("CLI response unavailable; inspect the original IDs before retrying: "
+                            + type(exc).__name__) from None
     if not isinstance(payload, dict) or payload.get("schemaVersion") not in ("1", "2"):
         raise WorkflowError("Unrecognized CLI response schema")
     if result.returncode != 0 or payload.get("ok") is not True:
-        error = payload.get("error") or {}
-        # Do not serialize tokens, signed URLs, raw provider payloads, or raw stderr.
-        raise WorkflowError("CLI {}: {} (reason: {}, action: {}, request: {})".format(result.returncode,
-            error.get("code", "unknown"), error.get("reason", "unknown"), error.get("requiredAction", "inspect"),
-            (payload.get("meta") or {}).get("requestId") or error.get("requestId", "unknown")))
+        raise canvas_failure(result.returncode, payload)
     data = payload.get("data")
     if not isinstance(data, dict):
         raise WorkflowError("CLI did not return an object in data")
@@ -229,6 +271,15 @@ def public_uuid(value, field):
     return value
 
 
+def public_resource_id(value):
+    if isinstance(value, str) and re.fullmatch(r"resource_[1-9][0-9]*(?:-(?:0|[1-9][0-9]*))?", value):
+        return value
+    try:
+        return public_uuid(value, "resource_id")
+    except WorkflowError:
+        raise WorkflowError("Expected a canonical UUID or workflow resource ID") from None
+
+
 def new_node_id():
     # Format verified by the installed CLI's local validation.
     alphabet = "0123456789abcdefghjkmnpqrstvwxyz"
@@ -246,21 +297,49 @@ def generation(node):
     return result
 
 
-def read_node(directory, record, media_type="video"):
+def read_node(directory, record, media_type="video", *, allow_missing=False):
     data = call_cli(directory, ["node", "show", "--project-id", record["project_id"],
                                "--node-id", record["node_id"]])
-    items = data.get("nodes", [])
-    if len(items) != 1 or items[0].get("result") != "FOUND" or not isinstance(items[0].get("node"), dict):
+    items = data.get("nodes")
+    if not isinstance(items, list) or len(items) != 1 or not isinstance(items[0], dict):
         raise WorkflowError("Saved node cannot be authoritatively read")
-    node = items[0]["node"]
+    item = items[0]
+    if allow_missing and item.get("result") == "NOT_FOUND" and item.get("nodeId") == record["node_id"]:
+        return None
+    node = item.get("node")
+    if (item.get("result") != "FOUND" or not isinstance(node, dict)
+            or item.get("nodeId", record["node_id"]) != record["node_id"]):
+        raise WorkflowError("Saved node cannot be authoritatively read")
     if node.get("nodeId") != record["node_id"] or node.get("type") != media_type:
         raise WorkflowError("Read-back node identity/type differs from the requested media")
     return node
 
 
-def snapshot(directory, shot):
+def novel_reference_id(shot, index):
+    """Resolve the frozen short-drama resource for one local reference slot."""
+    local = shot["references"][index] if index < len(shot["references"]) else {}
+    refs = shot["video_request"].get("references", [])
+    if not isinstance(refs, list):
+        raise WorkflowError("Expected an array of native video references")
+    native = refs[index] if index < len(refs) else {}
+    if not isinstance(native, dict) or not isinstance(local, dict):
+        raise WorkflowError("Invalid native video reference")
+    rid = local.get("novel_resource_id")
+    if rid is not None and not (isinstance(rid, str) and re.fullmatch(r"[0-9]+", rid)):
+        raise WorkflowError("Expected a decimal novel_resource_id")
+    if native:
+        pinned = native.get("ref")
+        if not isinstance(pinned, str) or not re.fullmatch(r"resource:[0-9]+", pinned):
+            raise WorkflowError("Native references must pin a concrete resource")
+        if rid is not None and pinned != "resource:" + rid:
+            raise WorkflowError("Conflicting short-drama resource IDs")
+        return pinned.split(":", 1)[1]
+    return rid
+
+
+def snapshot(directory, shot, *, short_drama=False):
     value = json.loads(json.dumps(shot))
-    for ref in value["references"]:
+    for index, ref in enumerate(value["references"]):
         if not isinstance(ref, dict):
             raise WorkflowError("Each reference must be an object")
         if ref.get("file") and ref.get("resource_id"):
@@ -272,9 +351,10 @@ def snapshot(directory, shot):
             ref["file"] = str(path)
             ref["sha256"] = sha256(path)
         if ref.get("resource_id"):
-            public_uuid(ref["resource_id"], "reference.resource_id")
+            public_resource_id(ref["resource_id"])
         if not ref.get("file") and not ref.get("resource_id"):
-            raise WorkflowError("Select a real reference file or resource_id first")
+            if not short_drama or not novel_reference_id(shot, index):
+                raise WorkflowError("Select a real reference file or resource_id first")
     return value
 
 
@@ -328,20 +408,9 @@ def save_shot(directory, project, state, shot):
         if record["phase"] != "saving":
             return record
         # Pure-save recovery reads first, then reuses exactly the frozen save IDs.
-        observed = call_cli(directory, ["node", "show", "--project-id", project_id,
-                                       "--node-id", record["node_id"]])
-        for item in observed.get("nodes", []):
-            if item.get("nodeId") == record["node_id"] and item.get("result") == "FOUND":
-                node = item.get("node") or {}
-                expected = {"mode": request["mode"], "prompt": request["prompt"], "model": request["model"],
-                    "ratio": request["ratio"], "resolution": request["resolution"],
-                    "durationSeconds": request["duration"], "outputCount": 1,
-                    "references": [{"kind": "node", "id": ref["node_id"]} for ref in record["references"]]}
-                if generation(node) != expected:
-                    raise WorkflowError("A saved node exists with different settings; inspect before retrying")
-                record.update(phase="saved", generation=generation(node))
-                write_state(directory, state)
-                return record
+        node = read_node(directory, record, allow_missing=True)
+        if node is not None:
+            return verify_saved_video(directory, state, record, request, node)
     else:
         record = {"input": inputs, "project_id": project_id, "node_id": new_node_id(),
             "update_id": str(uuid.uuid4()), "phase": "saving", "references": [],
@@ -381,15 +450,20 @@ def save_shot(directory, project, state, shot):
         args.extend(["--ref", "node:" + ref["node_id"]])
     data = call_cli(directory, args)
     node = data.get("node") or read_node(directory, record)
-    if node.get("nodeId") != record["node_id"]:
-        raise WorkflowError("Video node identity could not be confirmed")
-    record["generation"] = generation(node)
-    expected = {ref["node_id"] for ref in record["references"]}
-    observed = {ref["id"] for ref in record["generation"]["references"] if ref["kind"] == "node"}
-    if expected != observed or not expected.issubset(set(node.get("upstreamNodeIds", []))):
-        raise WorkflowError("Saved reference identities/connections differ from the planned references")
-    if record["generation"].get("outputCount") != 1:
-        raise WorkflowError("The saved node must produce exactly one video")
+    return verify_saved_video(directory, state, record, request, node)
+
+
+def verify_saved_video(directory, state, record, request, node):
+    if node.get("nodeId") != record["node_id"] or node.get("type") != "video":
+        raise WorkflowError("Video node identity/type could not be confirmed")
+    refs = [{"kind": "node", "id": ref["node_id"]} for ref in record["references"]]
+    expected = {k: request[k] for k in ("mode", "model", "prompt", "ratio", "resolution")}
+    expected.update(durationSeconds=request["duration"], outputCount=1, references=refs)
+    if generation(node) != expected:
+        raise WorkflowError("Saved video generation settings or ordered references differ from the shot")
+    if not all(ref["id"] in node.get("upstreamNodeIds", []) for ref in refs):
+        raise WorkflowError("Saved video is missing a planned reference connection")
+    record["generation"] = expected
     record["phase"] = "saved"
     write_state(directory, state)
     return record
@@ -474,7 +548,7 @@ def resume_shot(directory, state, shot):
         record["phase"] = "failed" if operation_state == "failed" else "needs_check" if operation_state not in ("running", "pending") else "submitted"
         write_state(directory, state)
         return record
-    resource_id = public_uuid(resources[0].get("resourceId"), "resource_id")
+    resource_id = public_resource_id(resources[0].get("resourceId"))
     resource = call_cli(directory, ["resource", "get", resource_id, "--project-id", record["project_id"]])
     # Resource lookup reports `success` in v1.3.0. Older responses may use `succeeded`.
     if (resource.get("resourceId") != resource_id or resource.get("type") != "video"
@@ -1293,6 +1367,7 @@ def execute_batch(command, directory, project, episode, state):
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Local single-shot workflow")
     parser.add_argument("--project-dir", type=Path, required=True)
+    parser.add_argument("--episode", help="Use shots/EPISODE.json instead of shots.json")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("status", help="Read current inputs and state without contacting the platform")
     for command in ("save", "quote", "run", "resume", "select"):
@@ -1316,15 +1391,22 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         directory = args.project_dir.resolve()
-        project, episode = load_inputs(directory)
         if args.command == "status":
+            project, episode = load_inputs(directory, args.episode)
             state = load_state(directory, project)
             print(json.dumps({"project_id": project["project_id"],
                               "shots": [shot_key(shot) for shot in episode["shots"]],
                               "state": state}, ensure_ascii=False, indent=2))
         else:
             with project_lock(directory):
+                project, episode = load_inputs(directory, args.episode)
                 state = load_state(directory, project)
+                if args.command == "run":
+                    if episode.get("episode_id") in state.get("role_workflows", {}):
+                        raise WorkflowError("Use pipeline.py advance for a role-managed episode")
+                    targets = batch_shots(episode) if args.all else [choose_shot(episode, args.shot, args.revision)]
+                    if any("schedule" in shot for shot in targets):
+                        raise WorkflowError("Use pipeline.py dispatch for shots with scheduling dependencies")
                 if args.command == "reconcile":
                     if project.get("generator") not in ("kling", "jimeng"):
                         raise WorkflowError("reconcile requires project.json generator kling or jimeng")
