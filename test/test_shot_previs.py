@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 import production as media
 import workflow as core
-from test_canvas_assets import CanvasFixture
+from test.test_canvas_assets import CanvasFixture
 
 
 class ShotPrevisTests(CanvasFixture):

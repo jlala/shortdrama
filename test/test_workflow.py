@@ -13,7 +13,7 @@ class WorkflowTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.directory = Path(self.temporary.name)
-        root = Path(__file__).resolve().parent
+        root = Path(__file__).resolve().parents[1]
         self.project = json.loads((root / "examples/project-input.json").read_text())
         self.shots = json.loads((root / "examples/episode-input.json").read_text())
         self.write_inputs()

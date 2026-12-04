@@ -44,7 +44,7 @@
 | 可灵 CLI | `.tools/kling/node_modules/.bin/kling`，`@klingai/cli-cn` 0.2.3，2026-10-24 装在项目内，未全局安装；已用浏览器 OAuth 登录，凭证在 `~/.kling/.credentials` | 可查询模型与账户；账号为非会员、命令行可用灵感值为0，暂不能提交生成。详见 `.tools/kling/README.md` |
 | 项目规则 | 项目目录及`/Users/jiela`、`/Users/jiela/jlala`下没有AGENTS.md或CLAUDE.md | 无额外规则 |
 
-自动测试：`PYTHONDONTWRITEBYTECODE=1 python3 -m unittest test_workflow test_production`共25项，24项通过，1项因缺少libass跳过（`test_visible_subtitles_and_narration_gain_in_actual_output`）。
+当时运行工作流和本地制作测试（当前复跑命令为 `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest test.test_workflow test.test_production`），共25项，24项通过，1项因缺少libass跳过（`test_visible_subtitles_and_narration_gain_in_actual_output`）。
 
 实测：`production.py inspect`已完整解码`runs/xiangchongchong-image-v02/inputs/视频节点 1.mp4`（5.04秒，720×1280，24fps，H.264＋AAC）。该片段由用户在LibTV生成，画面带平台水印。
 

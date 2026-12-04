@@ -6,7 +6,7 @@ from unittest.mock import patch
 import production as media
 import workflow as core
 import novel_batch
-from test_canvas_assets import CanvasFixture
+from test.test_canvas_assets import CanvasFixture
 
 
 class VideoNodeTests(CanvasFixture):

@@ -10,7 +10,7 @@ import image_jobs
 import pipeline
 import production as media
 import workflow as core
-import test_roles
+from test import test_roles
 
 
 class ProductionRequestTests(unittest.TestCase):

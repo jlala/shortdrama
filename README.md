@@ -446,7 +446,9 @@ jimeng-novel model list --type video
 ## 验证
 
 ```bash
-PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -v
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s test -t . -v
+# 单独运行工作流测试
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest -v test.test_workflow
 ```
 
 2026-11-01：51项测试，50项通过，1项因本机 FFmpeg 缺少 libass 跳过（字幕烧录）。其中17项为可灵接入测试，9项为即梦 dreamina CLI 接入测试，全部使用固定返回，不调用真实服务。即梦 `user_credit` 返回空账号（user_id 为0）时，`run` 改用用户在网页核对、写入 `generation_authorization.jimeng_balance_override`（credits、checked_at、source）的余额，并扣除此后本项目已提交的积分。
