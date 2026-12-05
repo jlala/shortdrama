@@ -1,7 +1,9 @@
 """Versioned creative-role handoffs for an episode. Mutating callers hold the project lock."""
 import hashlib
 import json
+import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import uuid
@@ -22,6 +24,45 @@ OUTPUTS = ("分集剧本 Markdown", "分场导演台本 JSON", "定稿资产清�
 SKILLS = Path(__file__).resolve().parent / ".agents" / "skills"
 Error = core.WorkflowError
 DIALOGUE_ROLES = ("film-editor", "quality-reviewer")
+PROVIDERS = ("codex", "gemini")
+PROVIDER_OPTIONS = ("auto", "codex", "gemini")
+
+
+def detect_host_provider():
+    """Identify the active host environment when running inside Antigravity/Gemini or Codex."""
+    if os.environ.get("ANTIGRAVITY_AGENT"):
+        return "gemini"
+    if os.environ.get("CODEX_THREAD_ID") or os.environ.get("CODEX_HOME"):
+        return "codex"
+    return None
+
+
+def resolve_provider(directory=None, explicit=None, project=None, *, for_subprocess=False):
+    """Resolve the active director/image backend: explicit > env > project.json > auto."""
+    configured = explicit
+    if not configured:
+        configured = os.environ.get("SHORTDRAMA_PROVIDER", "").strip() or None
+    if not configured:
+        if project is None and directory is not None:
+            path = Path(directory) / "project.json"
+            if path.is_file():
+                project = core.read_json(path)
+        if isinstance(project, dict):
+            raw = project.get("director_provider")
+            if raw is not None:
+                configured = str(raw).strip() or None
+    if configured is None:
+        configured = "auto"
+    if configured not in PROVIDER_OPTIONS:
+        raise Error("Unsupported director provider: " + str(configured))
+    if configured != "auto":
+        return configured
+    if for_subprocess:
+        return "codex"
+    host = detect_host_provider()
+    if host:
+        return host
+    return "codex" if shutil.which("codex") else "gemini"
 
 
 def order(state, ep, repair=None):

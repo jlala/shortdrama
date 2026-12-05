@@ -708,10 +708,11 @@ def ensure_dialogue_audit(directory, ep, repair=None):
     return stamp
 
 
-def current_role_task(directory, project, state, ep, repair=None, *, focus=None, shot=None):
+def current_role_task(directory, project, state, ep, repair=None, *, focus=None, shot=None, provider=None):
+    active_provider = roles.resolve_provider(directory, explicit=provider, project=project, for_subprocess=False)
     flow = roles.order(state, ep, repair)
     if repair and flow and flow.get("shot_selection"):
-        return {"stage":"complete", "selection":flow["shot_selection"]}
+        return {"stage":"complete", "selection":flow["shot_selection"], "provider":active_provider}
     if flow is None:
         raise Error("Start a role workflow for this episode with role-start --brief")
     if repair is None:
@@ -726,22 +727,22 @@ def current_role_task(directory, project, state, ep, repair=None, *, focus=None,
         preview = previs_task(directory, episode, state, plan, shot=shot)
         if shot:
             if preview:
-                return preview
+                return dict(preview, provider=active_provider)
             raise Error("No pending previs task for " + shot)
         fixes = plan["shot_rework"]
         if fixes and focus == "shot_rework":
-            return roles.task(directory, project, state, ep, shot_rework=fixes)
+            return dict(roles.task(directory, project, state, ep, shot_rework=fixes), provider=active_provider)
         if any(i["status"] == "await_review" for i in plan["items"]):
-            return shot_review_task(directory, project, state, episode, plan)
+            return dict(shot_review_task(directory, project, state, episode, plan), provider=active_provider)
         if preview and "blocked" not in preview:
-            return preview
+            return dict(preview, provider=active_provider)
         if fixes:
-            return roles.task(directory, project, state, ep, shot_rework=fixes)
+            return dict(roles.task(directory, project, state, ep, shot_rework=fixes), provider=active_provider)
         if preview:
-            return preview
+            return dict(preview, provider=active_provider)
         if roles.route_shot_rework(directory, state, ep, plan, episode):
-            return roles.task(directory, project, state, ep)
-    return packet
+            return dict(roles.task(directory, project, state, ep), provider=active_provider)
+    return dict(packet, provider=active_provider)
 
 
 def submit_role(directory, project, state, ep, role, token, file, note, repair=None):
@@ -802,28 +803,34 @@ def submit_role(directory, project, state, ep, role, token, file, note, repair=N
     return record
 
 
-def run_role(directory, ep, repair=None, *, retry_blocked=True):
+def run_role(directory, ep, repair=None, *, retry_blocked=True, provider=None):
     ensure_dialogue_audit(directory, ep, repair)
     core.identifier(ep, "episode")
     with roles.director_lock(directory):
-        return execute_role(directory, ep, repair, retry_blocked=retry_blocked)
+        return execute_role(directory, ep, repair, retry_blocked=retry_blocked, provider=provider)
 
 
-def generate_role_image(directory, ep, packet):
+def generate_role_image(directory, ep, packet, provider=None):
     key = packet["job_id"]
     with core.project_lock(directory,wait=True):
         project = core.read_json(directory/"project.json")
+        active = roles.resolve_provider(directory, explicit=provider, project=project, for_subprocess=True)
         state = core.load_state(directory,project)
-        current = current_role_task(directory,project,state,ep,focus=packet["owner_stage"],shot=packet.get("shot"))
+        current = current_role_task(directory,project,state,ep,focus=packet["owner_stage"],shot=packet.get("shot"),provider=active)
         if current.get("job_id") != key or current.get("task_id") != packet["task_id"]:
             raise Error("Image task changed before generation")
         job = image_jobs.find(state,ep,key)
+        if active == "gemini":
+            return role_handoff(
+                {"provider": "gemini", "note": "当前后端为 gemini，请使用内置生图工具生成后通过 image-result --provider gemini 提交。"},
+                current,
+            )
         reply_path = image_jobs.result_path(directory,ep,job)
         launch = job["status"]=="pending"
         if not launch and ("blocked" in current or job["status"]!="started" or not reply_path.is_file()):
             return role_handoff({},current)
         if launch:
-            image_jobs.reserve(directory,state,ep,job)
+            image_jobs.reserve(directory,state,ep,job,provider=active)
     error = None
     if launch:
         try:
@@ -840,7 +847,7 @@ def generate_role_image(directory, ep, packet):
         try:
             if error and not reply_path.is_file():
                 raise Error(error)
-            image=image_jobs.collect(directory,state,ep,job)
+            image=image_jobs.collect(directory,state,ep,job,provider=active)
         except (Error,OSError,ValueError,KeyError,TypeError) as exc:
             note="需核对原生图任务：" + str(exc)
             job.update(status="needs_check",error=note)
@@ -851,17 +858,23 @@ def generate_role_image(directory, ep, packet):
                 "record":{"job_id":key,"image":image}}
 
 
-def execute_role(directory, ep, repair=None, *, retry_blocked=True):
+def execute_role(directory, ep, repair=None, *, retry_blocked=True, provider=None):
     with core.project_lock(directory):
         project = core.read_json(directory / "project.json")
+        active = roles.resolve_provider(directory, explicit=provider, project=project, for_subprocess=True)
         state = core.load_state(directory, project)
-        packet = current_role_task(directory, project, state, ep, repair)
+        packet = current_role_task(directory, project, state, ep, repair, provider=active)
     if packet["stage"] == image_jobs.STAGE:
-        return generate_role_image(directory,ep,packet)
+        return generate_role_image(directory,ep,packet,provider=provider)
     if packet["stage"] not in ("role", "shot_review", "shot_rework", *previs.STAGES):
         return {"next_action": packet["stage"]}
     if "blocked" in packet and not retry_blocked:
         return role_handoff({}, packet)
+    if active == "gemini":
+        return role_handoff(
+            {"provider": "gemini", "note": "当前后端为 gemini，请由当前总导演直接完成该工单并通过 role-submit 提交。"},
+            packet,
+        )
     # Creative work is outside the lock. Recheck the handoff before adopting anything.
     reply = roles.run_codex(directory, packet)
     note = roles.required_text(reply.get("note"), "worker note")
@@ -919,11 +932,11 @@ def role_handoff(result, packet, action="role_task"):
 def brief_output(directory, ep, result):
     """A desktop status update plus the exact full payload for on-demand inspection."""
     keys = ("next_action", "background_next_action", "episode", "episode_id", "repair", "route",
-            "stage", "role", "task_id", "shot", "job_id", "note", "stop_id", "errors",
+            "provider", "stage", "role", "task_id", "shot", "job_id", "note", "stop_id", "errors",
             "awaiting_authorization", "capacity_blockers")
     brief = {k: result[k] for k in keys if k in result}
     packet = result.get("role_task", result)
-    for k in ("stage", "role", "task_id", "shot", "job_id", "blocked"):
+    for k in ("provider", "stage", "role", "task_id", "shot", "job_id", "blocked"):
         if k in packet:
             brief[k] = packet[k]
     if packet.get("stage") == "shot_review" and packet.get("candidates"):
@@ -1079,11 +1092,12 @@ def advance(directory, episode_id, limit, size, repair=None, *, wait_for_lock=Fa
 
 def run_next_role(directory, args, result):
     """Keep technical polling and slot refill running while the single director examines footage."""
+    provider = getattr(args, "provider", None)
     if not (args.watch and result.get("background_next_action") == "poll"
             and result["role_task"]["stage"] in ("shot_review", "shot_rework", image_jobs.STAGE, *previs.STAGES)):
-        return run_role(directory, args.episode, args.repair, retry_blocked=False)
+        return run_role(directory, args.episode, args.repair, retry_blocked=False, provider=provider)
     with ThreadPoolExecutor(max_workers=1) as executor:
-        worker = executor.submit(run_role, directory, args.episode, args.repair, retry_blocked=False)
+        worker = executor.submit(run_role, directory, args.episode, args.repair, retry_blocked=False, provider=provider)
         while not wait([worker], timeout=args.poll_seconds).done:
             progress = advance(directory, args.episode, args.max_in_flight, args.size, args.repair, wait_for_lock=True)
             if progress.get("errors") or progress.get("background_next_action") != "poll":
@@ -1135,7 +1149,7 @@ def drive(directory, args, *, retry_blocked_once=False):
         if (retry_blocked_once and args.run_roles and result["next_action"]=="role_blocked"
                 and packet.get("stage")!="image_generation"):
             retry_blocked_once = False
-            work = run_role(directory,args.episode,args.repair,retry_blocked=True)
+            work = run_role(directory,args.episode,args.repair,retry_blocked=True,provider=getattr(args,"provider",None))
             if work["next_action"]=="role_completed":
                 continue
             return work
@@ -1153,6 +1167,8 @@ def drive(directory, args, *, retry_blocked_once=False):
                 return dict(result,next_action="no_progress",note="相同输入再次回到同一工单，请核对上次交付和缺项。")
             seen_tasks.add(token)
             work = run_next_role(directory,args,result)
+            if work["next_action"]=="role_task":
+                return work
             if work["next_action"]=="role_blocked":
                 if packet["stage"] in (*previs.STAGES,image_jobs.STAGE) or (args.watch and result.get("background_next_action")=="poll"):
                     continue
@@ -1180,6 +1196,7 @@ def main(argv=None):
     parser.add_argument("--project-dir", type=Path, required=True)
     parser.add_argument("--episode", help="Use shots/EPISODE.json; default is shots.json")
     parser.add_argument("--repair", help="Operate a named dialogue correction independently of the full episode")
+    parser.add_argument("--provider", choices=roles.PROVIDER_OPTIONS, default=None, help="Director/image backend: auto, codex, or gemini")
     sub = parser.add_subparsers(dest="command", required=True)
     catalog = sub.add_parser("roles", help="List the six repository skills and their outputs")
     catalog.add_argument("--role", choices=roles.ROLES, help="Read one complete skill")
@@ -1196,6 +1213,7 @@ def main(argv=None):
     recovery = image.add_mutually_exclusive_group(required=True)
     recovery.add_argument("--file",type=Path,help="Actual generated image for this job")
     recovery.add_argument("--retry",action="store_true",help="Retry after verifying the original produced no usable image")
+    image.add_argument("--provider",dest="image_provider",choices=roles.PROVIDERS,default=None,help="Record which image backend produced the file")
     image.add_argument("--note",required=True)
     begin = sub.add_parser("role-start", help="Use creative-role handoffs for this episode")
     begin.add_argument("--brief", required=True)
@@ -1218,7 +1236,7 @@ def main(argv=None):
     audit.add_argument("--file", type=Path, help="Standalone candidate MP4")
     audit.add_argument("--script", type=Path, help="Approved dialogue script for the standalone candidate")
     audit.add_argument("--name", action="append", default=[], help="Additional proper name for standalone comparison")
-    sub.add_parser("role-run", help="Run one pending role with the installed Codex CLI")
+    sub.add_parser("role-run", help="Run one pending role with the selected director backend (codex or gemini)")
     done = sub.add_parser("role-submit", help="Validate and hand off a locally authored role deliverable")
     done.add_argument("role", choices=roles.ROLES)
     done.add_argument("--task-id", required=True)
@@ -1255,7 +1273,7 @@ def main(argv=None):
     sub.add_parser("dispatch").add_argument("--max-in-flight", type=int)
     a = sub.add_parser("advance", help="Resume, schedule authorized shots, or assemble after review")
     a.add_argument("--watch", action="store_true", help="Poll until work needs a decision or the episode is assembled")
-    a.add_argument("--run-roles", action="store_true", help="Invoke the Codex CLI for successive ready role tasks")
+    a.add_argument("--run-roles", action="store_true", help="Invoke the selected director backend for successive ready role tasks")
     for command in (role_task, plan_cmd, a, produce):
         command.add_argument("--brief-output", action="store_true", help="Show actionable status and a local reference to the full JSON")
     for command in (a,produce):
@@ -1330,7 +1348,7 @@ def main(argv=None):
                 match=intake.FRAMES.search(intake.QUOTED.sub("",request))
                 if match:
                     span=list(map(int,match.groups()))
-            intent=intake.classify(directory,request)
+            intent=intake.classify(directory,request,provider=args.provider,project=project)
             order=intake.open_request(directory,args,request,intent,span,frame_window)
             result=order
             if order["next_action"]=="opened":
@@ -1338,7 +1356,7 @@ def main(argv=None):
                 if args.open_only:
                     with core.project_lock(directory):
                         state=core.load_state(directory,project)
-                        result=dict(order,role_task=current_role_task(directory,project,state,args.episode,args.repair))
+                        result=dict(order,role_task=current_role_task(directory,project,state,args.episode,args.repair,provider=args.provider))
                 else:
                     args.watch=args.run_roles=True
                     outcome=drive(directory,args,retry_blocked_once=order["route"]=="resume")
@@ -1365,14 +1383,15 @@ def main(argv=None):
                         job.setdefault("reconciliation",[]).append(dict(previous,note=note,at=core.timestamp()))
                         job.update(status="pending",attempt=job.get("attempt",1)+1)
                 else:
-                    image_jobs.collect(directory,state,args.episode,job,roles.project_file(directory,str(args.file)))
+                    img_provider = args.image_provider or (args.provider if args.provider in roles.PROVIDERS else None)
+                    image_jobs.collect(directory,state,args.episode,job,roles.project_file(directory,str(args.file)),provider=img_provider)
                     job["reconciliation_note"]=note
                 core.write_state(directory,state)
                 result=job
         elif args.command == "advance":
             result = record_stop(directory,args,drive(directory,args))
         elif args.command == "role-run":
-            result = run_role(directory, args.episode, args.repair)
+            result = run_role(directory, args.episode, args.repair, provider=args.provider)
         elif args.command == "overview":
             result = overview(directory, project, core.load_state(directory, project))
         elif args.command == "audit-credits":
@@ -1424,7 +1443,7 @@ def main(argv=None):
                     core.write_state(directory,state)
                     result=stop
                 elif args.command == "role-task":
-                    result = current_role_task(directory, project, state, args.episode, args.repair, shot=args.shot)
+                    result = current_role_task(directory, project, state, args.episode, args.repair, shot=args.shot, provider=args.provider)
                 elif args.command == "role-submit":
                     current_role_task(directory, project, state, args.episode, args.repair)
                     result = submit_role(directory, project, state, args.episode, args.role, args.task_id,

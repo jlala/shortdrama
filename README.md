@@ -62,9 +62,9 @@ python3 pipeline.py --project-dir runs/coffee-roles --episode E01 advance
 
 ### 缺图自动制作与签收
 
-美术或摄影发现缺图时，可以在自己的工单先提交 `image_requests`。每张图单独写 `asset`（资产版本或镜头与视图）、`kind`、`prompt` 和项目内参考图路径 `references`。美术可申请角色三视图、无人空景、道具与风格图，摄影可申请正式首尾帧、构图图和预演姿态。自动模式冻结参考图并调用 Codex 内置生图，实际图片复制至 `role-work/集号/images/`，连同来源、提示词、参考版本和文件摘要送回原角色看图。美术签收整份资产清单后同步即梦；拍摄端帧仍须导演预演验收。
+美术或摄影发现缺图时，可以在自己的工单先提交 `image_requests`。每张图单独写 `asset`（资产版本或镜头与视图）、`kind`、`prompt` 和项目内参考图路径 `references`。美术可申请角色三视图、无人空景、道具与风格图，摄影可申请正式首尾帧、构图图和预演姿态。程序冻结参考图并按选定后端执行生图（Codex CLI 自动调用内置生图，或 Gemini/Antigravity 宿主使用内置生图后通过 `image-result --provider gemini` 入库），实际图片复制至 `role-work/集号/images/`，连同来源（`codex_image_gen` / `gemini_image_gen`）、提示词、参考版本和文件摘要送回原角色看图。美术签收整份资产清单后同步即梦；拍摄端帧仍须导演预演验收。
 
-生图使用已登录且具备内置生图能力的 Codex CLI。遇到结果不确定，工单保留原编号，重启后优先读回原结果。找回原图时可运行 `image-result --job 工单编号 --file 原图.png --note "找回原生图输出"`；核实原任务没有可用结果后可用 `--retry --note "核对依据"` 再尝试。以上命令前均指定项目目录与集号。即梦视频生成继续使用该项目既有授权和积分预算。
+总导演/生图后端可通过 `--provider auto|codex|gemini`、环境变量 `SHORTDRAMA_PROVIDER` 或 `project.json` 的 `director_provider` 指定。`auto` 模式下，`role-task` 自动识别当前对话宿主（Antigravity/Gemini 或 Codex）；`role-run`、`advance --run-roles` 等子进程自动推进命令默认走 `codex`，如需改为由当前 Gemini/Antigravity 宿主接手（不拉起 `codex exec`），显式指定 `--provider gemini`、设置 `SHORTDRAMA_PROVIDER=gemini` 或在 `project.json` 配置 `"director_provider": "gemini"`。在 `gemini` 模式下，`produce` 对明确的自然语言指令（开新集、对白局修、画面局修、续做）仍按本地规则自动路由；意图模糊时直接返回 `clarify` 请创作者明确范围，不调用外部模型。遇到生图结果不确定，工单保留原编号，重启后优先读回原结果。找回原图或提交宿主生成图时可运行 `image-result --job 工单编号 --file 原图.png [--provider gemini|codex] --note "来源说明"`（未传 `--provider` 时沿用原工单后端或记为 `supplied_image_result`，不按终端环境猜测）；核实原任务没有可用结果后可用 `--retry --note "核对依据"` 再尝试。以上命令前均指定项目目录与集号。即梦视频生成继续使用该项目既有授权和积分预算。
 
 ### 美术定稿后同步到即梦
 

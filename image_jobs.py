@@ -13,6 +13,16 @@ Error = core.WorkflowError
 STAGE = "image_generation"
 ART = {"character", "environment", "prop", "style"}
 CAMERA = {"first_frame", "last_frame", "pose", "still"}
+PROVIDERS = ("codex", "gemini")
+ORIGINS = {"codex": "codex_image_gen", "gemini": "gemini_image_gen"}
+
+
+def origin_for(provider=None):
+    if provider is None:
+        return "supplied_image_result"
+    if provider not in ORIGINS:
+        raise Error("Unsupported image provider: " + str(provider))
+    return ORIGINS[provider]
 
 
 def digest(data):
@@ -152,25 +162,44 @@ def generated_root():
     return Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").resolve() / "generated_images"
 
 
-def reserve(directory, state, ep, job):
+def reserve(directory, state, ep, job, provider="codex"):
+    if provider not in PROVIDERS:
+        raise Error("Unsupported image provider: " + str(provider))
     for r in job["request"]["references"]:
         media.verified(r)
     reply = result_path(directory, ep, job)
     reply.parent.mkdir(parents=True, exist_ok=True)
-    root = generated_root()
-    # The CLI assigns the new ID after launch. Exclude all pre-existing output folders.
-    before = sorted(p.name for p in root.iterdir() if p.is_dir()) if root.is_dir() else []
-    media.write_json(reply.with_suffix(".before.json"), {"sessions": before})
+    if provider == "codex":
+        root = generated_root()
+        # The CLI assigns the new ID after launch. Exclude all pre-existing output folders.
+        scan_error = None
+        try:
+            before = sorted(p.name for p in root.iterdir() if p.is_dir()) if root.is_dir() else []
+        except OSError as exc:
+            before = []
+            scan_error = str(exc)
+        before_doc = {"sessions": before}
+        if scan_error:
+            before_doc["scan_error"] = scan_error
+            job["before_scan_error"] = scan_error
+        else:
+            job.pop("before_scan_error", None)
+        media.write_json(reply.with_suffix(".before.json"), before_doc)
     job.update(
         status="started",
+        provider=provider,
         attempt=job.get("attempt", 1),
         started_at=core.timestamp(),
-        session_scope="attempt", session=None, existing=[],
+        session_scope="attempt" if provider == "codex" else "host",
+        session=None,
+        existing=[],
     )
     core.write_state(directory, state)
 
 
-def collect(directory, state, ep, job, external=None):
+def collect(directory, state, ep, job, external=None, *, provider=None, origin=None):
+    if provider is not None and provider not in PROVIDERS:
+        raise Error("Unsupported image provider: " + str(provider))
     if job["status"] == "candidate":
         media.verified(job["image"])
         if external and core.sha256(external) != job["image"]["sha256"]:
@@ -178,6 +207,8 @@ def collect(directory, state, ep, job, external=None):
         return job["image"]
     for r in job["request"]["references"]:
         media.verified(r)
+    sid = None
+    resolved_provider = provider or job.get("provider")
     if external is None:
         reply = core.read_json(result_path(directory, ep, job))
         if reply.get("status") != "ready":
@@ -198,11 +229,12 @@ def collect(directory, state, ep, job, external=None):
         path = Path(content["file"]).resolve()
         if path.parent != (generated_root() / sid).resolve() or path.name in job.get("existing", []):
             raise Error("Image receipt does not identify a new output of this director session")
-        origin = "codex_image_gen"
+        resolved_provider = resolved_provider or "codex"
+        origin = origin or origin_for(resolved_provider)
         job["session"] = sid
     else:
         path = Path(external).resolve()
-        origin = "supplied_image_result"
+        origin = origin or (origin_for(resolved_provider) if resolved_provider else "supplied_image_result")
     if not path.is_file():
         raise Error("Image output is unavailable: " + str(path))
     folder = result_path(directory, ep, job).parent / "candidate"
@@ -214,6 +246,8 @@ def collect(directory, state, ep, job, external=None):
         received_at=core.timestamp(),
         image={k: info[k] for k in ("file", "sha256", "width", "height")},
     )
+    if resolved_provider:
+        job["provider"] = resolved_provider
     job.pop("error", None)
     receipt = folder / ("generation-%d.json" % job.get("attempt", 1))
     media.write_json(
@@ -224,6 +258,7 @@ def collect(directory, state, ep, job, external=None):
             "episode": ep,
             "request": job["request"],
             "source": origin,
+            "provider": resolved_provider,
             "original": str(path),
             "image": job["image"],
             "session": sid if external is None else None,

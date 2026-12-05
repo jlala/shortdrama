@@ -17,7 +17,7 @@ description: 为 shortdrama 制作或复用角色、场景、道具及画风参�
 
 ### 新资产制作
 
-缺少实际图片时直接交生图工单，例如 `{"image_requests":[{"asset":"茶杯@v01","kind":"prop","prompt":"白底完整蓝陶杯，能看清杯耳与杯沿","references":[]}]}`。kind 可用 character、environment、prop、style。三视图可用一张三视合板，各机位空景分别下单。references 填已选本地参考图；程序冻结参考并调用本项目总导演的 Codex 内置生图。一次交付只交请求或正式清单。
+缺少实际图片时直接交生图工单，例如 `{"image_requests":[{"asset":"茶杯@v01","kind":"prop","prompt":"白底完整蓝陶杯，能看清杯耳与杯沿","references":[]}]}`。kind 可用 character、environment、prop、style。三视图可用一张三视合板，各机位空景分别下单。references 填已选本地参考图；程序冻结参考并按当前总导演后端（Codex 或 Gemini/Antigravity）调用内置生图并登记来源。一次交付只交请求或正式清单。
 
 收到 `image_candidates` 时逐张查看候选与定稿参考。通过后用候选的 `image.file` 填正式资产清单的 files；有问题时写清视觉修订并提交新的 image_requests。只在整个美术清单验收通过后同步到画布。
 

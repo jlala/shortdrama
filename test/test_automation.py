@@ -7,8 +7,10 @@ from pathlib import Path
 from unittest.mock import patch
 
 import image_jobs
+import intake
 import pipeline
 import production as media
+import role_flow as roles
 import workflow as core
 from test import test_roles
 
@@ -430,6 +432,91 @@ class ProductionRequestTests(unittest.TestCase):
             "已找回原始文件",
         )
         self.assertEqual(self.cli("--episode", "E01", "role-task")["stage"], "role")
+
+    def test_provider_resolution_and_gemini_host_image_handoff(self):
+        with patch.dict("os.environ", {"ANTIGRAVITY_AGENT": "1"}, clear=True):
+            self.assertEqual(roles.resolve_provider(self.root), "gemini")
+            self.assertEqual(roles.resolve_provider(self.root, explicit="codex"), "codex")
+        with patch.dict("os.environ", {"CODEX_HOME": "/tmp/codex"}, clear=True):
+            self.assertEqual(roles.resolve_provider(self.root), "codex")
+            self.assertEqual(roles.resolve_provider(self.root, explicit="gemini"), "gemini")
+        with patch.dict("os.environ", {"SHORTDRAMA_PROVIDER": "gemini", "CODEX_HOME": "/tmp/codex"}, clear=True):
+            self.assertEqual(roles.resolve_provider(self.root, for_subprocess=True), "gemini")
+
+        req = self.request_image(self.art_stage())
+        with patch("role_flow.run_codex", side_effect=AssertionError("should not invoke codex under gemini")):
+            handed = self.cli("--provider", "gemini", "--episode", "E01", "advance", "--run-roles")
+        self.assertEqual(handed["next_action"], "role_task")
+        self.assertEqual(handed["provider"], "gemini")
+        self.assertEqual(handed["role_task"]["stage"], "image_generation")
+
+        src = media.ROOT / "assets/coffee-morning/first-frame-v1.png"
+        job = self.cli(
+            "--episode",
+            "E01",
+            "image-result",
+            "--job",
+            req["job_id"],
+            "--file",
+            str(src),
+            "--provider",
+            "gemini",
+            "--note",
+            "Antigravity Gemini 内置生图交付",
+        )
+        self.assertEqual(job["origin"], "gemini_image_gen")
+        self.assertEqual(job["provider"], "gemini")
+        receipt = core.read_json(Path(job["receipt"]["file"]))
+        self.assertEqual(receipt["source"], "gemini_image_gen")
+        self.assertEqual(receipt["provider"], "gemini")
+        resumed = self.cli("--provider", "gemini", "--episode", "E01", "role-task")
+        self.assertEqual(resumed["stage"], "role")
+        self.assertEqual(resumed["provider"], "gemini")
+        self.assertEqual(len(resumed["image_candidates"]), 1)
+
+        # 普通角色工单（stage == "role"）通过 project.json 的 director_provider 交接给 Gemini 宿主，不调用 codex
+        self.project["director_provider"] = "gemini"
+        media.write_json(self.root / "project.json", self.project)
+        with patch("role_flow.run_codex", side_effect=AssertionError("should not invoke codex under project gemini")):
+            role_handed = self.cli("--episode", "E01", "advance", "--run-roles")
+        self.assertEqual(role_handed["next_action"], "role_task")
+        self.assertEqual(role_handed["provider"], "gemini")
+        self.assertEqual(role_handed["role_task"]["stage"], "role")
+        self.assertEqual(role_handed["role_task"]["role"], "art-director")
+
+        # intake.classify 在 gemini 下：明确请求仍走本地规则，模糊请求直接 clarify 不调用 codex
+        with patch("role_flow.run_codex", side_effect=AssertionError("should not invoke codex for gemini intake")):
+            self.assertEqual(intake.classify(self.root, "做第一集，静物咖啡杯", project=self.project)["route"], "new_episode")
+            ambiguous = intake.classify(self.root, "看看这段怎么处理比较好", project=self.project)
+            self.assertEqual(ambiguous["route"], "clarify")
+
+        # 非法 director_provider 必须报错
+        with self.assertRaises(core.WorkflowError):
+            roles.resolve_provider(self.root, explicit="unknown_backend")
+        with self.assertRaises(core.WorkflowError):
+            roles.resolve_provider(self.root, project={"director_provider": "invalid"})
+
+    def test_image_result_without_provider_does_not_misattribute_from_host_env(self):
+        req = self.request_image(self.art_stage())
+        src = media.ROOT / "assets/coffee-morning/first-frame-v1.png"
+        # 即使运行在 ANTIGRAVITY_AGENT=1 环境下，未传 --provider 也不应误标为 gemini_image_gen
+        with patch.dict("os.environ", {"ANTIGRAVITY_AGENT": "1"}):
+            job = self.cli(
+                "--episode",
+                "E01",
+                "image-result",
+                "--job",
+                req["job_id"],
+                "--file",
+                str(src),
+                "--note",
+                "找回外部原图",
+            )
+        self.assertEqual(job["origin"], "supplied_image_result")
+        self.assertNotIn("provider", job)
+        receipt = core.read_json(Path(job["receipt"]["file"]))
+        self.assertEqual(receipt["source"], "supplied_image_result")
+        self.assertIsNone(receipt["provider"])
 
 
 class ReworkTests(unittest.TestCase):

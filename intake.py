@@ -42,7 +42,7 @@ def clarify(note, **fields):
     return dict(next_action="needs_input", note=note, **fields)
 
 
-def classify(directory, request):
+def classify(directory, request, provider=None, project=None):
     # Use the obvious commands offline; let the project director interpret other wording.
     lines = QUOTED.findall(request)
     instruction = QUOTED.sub("", request)
@@ -81,6 +81,11 @@ def classify(directory, request):
         "output": "判断实际制作意图。content 交 JSON，route 为 new_episode、dialogue_fix、picture_fix、resume 或 clarify。"
         "对白局修可填 original、target，逐字摘自请求。若涉及重拍、混合范围或仅询问、取消、意图不明，交 clarify 和具体问题。",
     }
+    if roles.resolve_provider(directory, explicit=provider, project=project, for_subprocess=True) == "gemini":
+        return {
+            "route": "clarify",
+            "note": "当前后端为 gemini 宿主模式，请明确开新集、对白修订或画面局修范围。",
+        }
     with roles.director_lock(directory):
         reply = roles.run_codex(directory, packet)
     if reply.get("status") != "ready":
