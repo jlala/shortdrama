@@ -26,7 +26,7 @@ def invoke(directory, args, partial=False):
     if isinstance(detail, dict) and detail.get("code") == "DEPENDENCY_MISSING":
         raise Error("Short-drama CLI DEPENDENCY_MISSING: check Node.js 18+ (JIMENG_NOVEL_NODE) "
                     "and FFmpeg (FFMPEG) for this command")
-    if not partial and (result.returncode or payload.get("status") != "success" or payload.get("error")):
+    if not partial and (result.returncode or payload.get("status") not in ("success", "running") or payload.get("error")):
         detail = payload.get("error") or {}
         raise Error("Short-drama CLI failed: " + str(detail.get("code", "unknown") if isinstance(detail, dict) else detail))
     return payload
@@ -313,7 +313,11 @@ def attach_receipt(directory, state, batch_id, payload):
         if (not isinstance(run, str) or not run or not isinstance(thread, str) or not thread
                 or any(r.get("generation_id") == run for r in state["operations"].values())):
             record["phase"] = "needs_check"
-            errors.append({"shot": key, "error": "受理不确定，保留额度并核对原提交回执"})
+            detail = row.get("error") or payload.get("error")
+            err_entry = {"shot": key, "error": "受理不确定，保留额度并核对原提交回执"}
+            if detail:
+                err_entry["detail"] = detail
+            errors.append(err_entry)
         else:
             record.update(phase="submitted", generation_id=run, thread_id=thread)
             accepted.append(key)
@@ -456,8 +460,9 @@ def reconcile_unsent(directory, state, key, evidence):
     node = rec["node_id"]
     live = read_video_nodes(directory, rec["project_id"], rec["team_id"], [node])[node]
     st = live.get("state") or {}
+    expected_gen = (rec.get("video_node") or {}).get("generation") or rec["input"]["video_request"]
     if (live.get("selectedAssetId") or st.get("status") != "ready" or st.get("runId") or st.get("outputs")
-            or (live.get("config") or {}).get("generation") != rec["input"]["video_request"]):
+            or not same_generation((live.get("config") or {}).get("generation"), expected_gen)):
         raise Error("Node history or configuration conflicts with unsent reconciliation")
     state.setdefault("unsent_history", []).append({"shot": key, "operation": rec, "evidence": evidence,
                                                   "reconciled_at": core.timestamp()})

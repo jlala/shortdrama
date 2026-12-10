@@ -89,6 +89,7 @@ def validate_design(shot):
 def node_config(directory, state, shot, receipt, scope, uploads):
     key = core.shot_key(shot)
     generation = copy.deepcopy(shot["video_request"])
+    generation.pop("count", None)
     specs = validate_design(shot)
     by_asset = receipt["assets"] if receipt else {}
     lineage = {}
