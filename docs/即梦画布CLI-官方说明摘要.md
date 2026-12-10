@@ -1,8 +1,8 @@
 # 即梦画布 CLI 使用说明摘要
 
-更新于 2026-12-04。项目安装 `dreamina-canvas 1.5.1`，commit `c252fd2a`，public / cn。已用官方清单校验 macOS arm64 二进制、Skill 包和版本元数据。[官方安装器](https://jimeng.jianying.com/canvas-cli/install.sh)
+更新于 2026-12-10。项目安装 `dreamina-canvas 1.5.2`，commit `df220ba1`，public / cn。已用官方清单校验 macOS arm64 二进制、Skill 包和版本元数据。本次核验覆盖登录状态、通用与导演台命令规格、3D 建卡与视频翻译命令规格、视频与 3D 模型目录。[官方安装器](https://jimeng.jianying.com/canvas-cli/install.sh)
 
-本版沿用 `schemaVersion: "2"`。相较 1.5.0，新增 3D 模型节点、视频翻译与可译性检查，资源上传支持本地预检，下载支持字幕附件。单镜执行器接受规范小写 UUID 及工作流资源号（如 `resource_123-0`）。保存中断后按原节点号回读类型、完整镜头参数及参考顺序，再决定是否继续保存。[工作流执行规格](workflow-execution-spec.md#8-验证状态)
+本版沿用 `schemaVersion: "2"`。1.5.1 引入 3D 模型节点、视频翻译与可译性检查、资源上传本地预检和字幕附件下载。单镜执行器接受规范小写 UUID 及工作流资源号（如 `resource_123-0`）。保存中断后按原节点号回读类型、完整镜头参数及参考顺序，再决定是否继续保存。[工作流执行规格](workflow-execution-spec.md#8-验证状态)
 
 本文件维护当前操作要点。[网页与 CLI 逐项核验](即梦网页功能与CLI逐项核验-2026-10-31.md)维护功能覆盖、实测结果与证据边界；[画布与导演台指南摘要](即梦短剧工作室-画布与导演台指南摘要.md)介绍网页制作方式。后续升级后重新核对，不累积已被替代的操作说明。
 
@@ -26,7 +26,7 @@
 |---|---|
 | 画布 | `canvas create/ls/use/current`；使用返回的实际项目 ID 与 webUrl |
 | 上传、查询、下载 | `resource upload/get/download`。正式上传必填目标 `--project-id`，下载沿用原资源和画布 |
-| 3D 模型 | `model ls --type model3d` 取模型、模式和参数；`node create model3d`、`node edit model3d` 支持模型声明的文生、图生或加纹理。自带模型先用 `resource upload --file 文件 --dry-run` 检查，再按项目登记并绑到 3D 节点。 |
+| 3D 模型 | `model ls --type model3d` 取模型、模式和参数；`node create model3d`、`node edit model3d` 支持模型声明的文生、图生或加纹理。1.5.2 本地上传仅接受自包含的 GLB，先用 `resource upload --type model3d --file 模型.glb --dry-run` 检查。 |
 | 视频翻译 | `node translate video inspect` 查源片资格与目标语言，`node translate video --dry-run` 校验本地参数。获批后逐语种记录提交号，用译版资源的 `resource download --attachment subtitle` 取字幕。 |
 | 文本 | `node create/edit text --text`；保存文本不等于运行网页文本 AI |
 | 图片 | `node create/edit image`，模式用 `--mode t2i` 或 `--mode i2i`，结合 `--prompt --model --ratio --resolution --count --ref`。`--background` 的可用值按 `model <模型 ID> --type image` 的模式规格选用，编辑时省略会保留旧值 |
@@ -39,10 +39,11 @@
 | 节点查询 | `node ls --project-id "<projectId>" --type video` 查定位摘要，`node show --project-id "<projectId>" --node-id "<nodeId>"` 读完整配置 |
 | 报价与运行 | `node quote/confirm/run`；保存节点与提交生成分开 |
 | 恢复任务 | `operation status/wait <原 submitId>` |
-| 后编辑 | `node upscale image/video`、`node cutout image`、`node interpolate video`、`node depth-capture video` |
+| 后编辑 | `node upscale image/video`、`node cutout image`、`node interpolate video`、`node depth-capture video`。1.5.2 视频超分参数列出 1080P、2K、4K、6K、8K，按目标模型查可用档位。 |
 | 提示词视频编辑 | `node video-edit --node-id "<源视频节点 ID>" --prompt "<编辑指令>"`。支持 `--ref node:<ID>` 或 `--ref res:<ID>`，后编辑积分凭证与任务按本操作处理。先用 `--dry-run` 核对本地参数 |
 | 样片转正 | `node promote video-sample`；转正规格、费用与有效期另行核对 |
 | 工作流 | `workflow capabilities/ls/get/quote/confirm/run/wait/cancel`。输入结构和恢复身份以当前 schema 为准。 |
+| 工作流模板 | 1.5.2 增加 `workflow template` 命令组，涵盖列表、详情、从分组创建、实例化和进度查询。当前环境的本人模板列表返回 `20203`。 |
 
 具体比例、时长、分辨率、数量及素材组合，取当前模型目录与调用契约的交集。目录有某项规格，不代表所有模式都可传该参数。例如，当前 `text-reading` 不接受 `--ref`，全能配音才允许对应参考。
 
@@ -81,6 +82,8 @@
 - 任务受理、终态、素材可用与实际文件验证分别记录。
 
 ## 验证范围
+
+2026-12-10 对比 1.5.1 与 1.5.2 的命令规格和既有视频节点的只读回执。两版均能读取同一节点，样本的报价均不可确认。1.5.2 上传预检接受 GLB、拒绝 OBJ，当前环境的模板列表返回服务端暂未开放。
 
 2026-12-04 对比 1.5.0 与 1.5.1 的命令规格；读取 3D 模型目录，用本地 dry-run 验证文生 3D、OBJ 上传与视频翻译。已有视频通过只读翻译检查（`preflight.status=ready`，15 个可选语种，本次源片时长上限 6 分钟）。此次未提交云端生成或译制。
 

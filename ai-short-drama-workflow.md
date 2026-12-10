@@ -6,7 +6,7 @@
 
 关键区别：`dreamina-canvas` 是本设计使用的画布 CLI；此前引用的 `dreamina` 是旧 Dreamina CLI。用户上传的页面截图提示旧 CLI 将于 11 月起停止维护并要求迁移 [S15]，因此本工作流不得自动回退到旧工具。正确命令末尾为 `canvas`（有 s），不是 `dreamina-canva`。旧命令和旧 Skill 路径不适用于本流程。安装、账号、版本和权限仍需实际验证。
 
-咖啡示例已有 GPT 首帧、中文临时旁白和 6 秒本地静态预演。本机的画布 CLI 为 `dreamina-canvas 1.5.1`，独立短剧 CLI 为 `jimeng-novel 1.0.14`，两者登录均通过核验。文中60–90秒、镜头数、布局和预算为制作建议，第11节上传门槛来自用户提供的平台手册。制作、发布和付费授权分别按实际用户指令处理。
+咖啡示例已有 GPT 首帧、中文临时旁白和 6 秒本地静态预演。本机的画布 CLI 为 `dreamina-canvas 1.5.2`，独立短剧 CLI 为 `jimeng-novel 1.0.16`，两者登录均通过核验。文中60–90秒、镜头数、布局和预算为制作建议，第11节上传门槛来自用户提供的平台手册。制作、发布和付费授权分别按实际用户指令处理。
 
 ## 1. 平台调研与设计取舍
 
@@ -683,7 +683,7 @@ Agent 先判断返工应发生在剧本、参考、关键帧、动态、音频�
 
 ### 10.2 安装、Skill 与动态发现
 
-本仓库使用独立画布 CLI [S14]，当前项目入口为 `.tools/bin/dreamina-canvas` **1.5.1**。独立短剧项目使用 `jimeng-novel` **1.0.14**，见[新版 CLI 能力接入](#108-新版-cli-能力接入)。
+本仓库使用独立画布 CLI [S14]，当前项目入口为 `.tools/bin/dreamina-canvas` **1.5.2**。独立短剧项目使用 `jimeng-novel` **1.0.16**，见[新版 CLI 能力接入](#108-新版-cli-能力接入)。
 
 ```bash
 # 在仓库根目录运行官方安装器，沿用项目内安装路径
@@ -794,7 +794,7 @@ mkdir -p ./downloads
 | 13 | 策略限制 | 查看具体限制及操作状态 |
 | 20 | 本地等待未完成，可继续查询 | 保留原 ID，继续查询，不新建生成 |
 
-画布 CLI 1.5.1 继续使用 `schemaVersion: "2"` 和数值 `error.code`，`diagnostics[].detail` 供本机排查。按错误码和实际操作状态判断，避免从诊断文字推断可重试。回查沿用提交时的 projectId、submitId 和 CLI 状态目录。仓库脚本使用原项目的 `.cli-state`，直接用 CLI 提交的任务应回原 CLI 环境查。排障记录命令时脱敏，保留版本、错误码及 `meta.requestId`。
+画布 CLI 1.5.2 继续使用 `schemaVersion: "2"` 和数值 `error.code`，`diagnostics[].detail` 供本机排查。按错误码和实际操作状态判断，避免从诊断文字推断可重试。回查沿用提交时的 projectId、submitId 和 CLI 状态目录。仓库脚本使用原项目的 `.cli-state`，直接用 CLI 提交的任务应回原 CLI 环境查。排障记录命令时脱敏，保留版本、错误码及 `meta.requestId`。
 
 ### 10.7 分阶段批量执行
 
@@ -804,13 +804,13 @@ Agent 先搭建节点和依赖，查看整张画布；只对已就绪节点报�
 
 ### 10.8 新版 CLI 能力接入
 
-画布 CLI 1.5.1 提供 3D 模型节点、视频翻译和字幕附件下载，专项创作预设可用 `skill list` 查询。镜头生成继续用现有工作流，专项功能按下表直接调用 CLI。各版本的实测范围见[当前 CLI 说明](docs/即梦画布CLI-官方说明摘要.md)。
+画布 CLI 1.5.2 新增 `workflow template` 命令组。当前环境查询本人模板返回 `20203`，现有分集流程继续使用镜头和节点的独立记录。视频超分增加 1080P、6K、8K 档位，实际可用档位随模型。各版本的实测范围见[当前 CLI 说明](docs/即梦画布CLI-官方说明摘要.md)。
 
-独立短剧 CLI 1.0.14 继续用 `model list`、`node list`。续作从已绑定剧目录用 `canvas get` 核对画布。初始化正在进行时按返回指引执行 `canvas wait` 续查同一任务。用 `node list --key "<镜头 key>" --config` 只读回查配置，用 `schema get --command 'node create'` 查看生成参数。续查并下载已有生成使用 `node result --key "<镜头 key>" --out "<下载目录>"`，该命令会回写结果。
+独立短剧 CLI 1.0.16 的 `generate-video` 和 `generate-audio` 支持用 `--count` 指定直出次数。按 key 前缀批量操作、仅分组的 `node batch`、多文件上传，以及 `node run --async` 和 `node result --all-running` 从 1.0.15 起已支持。分集自动化沿用已核价的具体节点 ID 提交，每个镜头版本生成一条候选，续查使用原任务标识。续作从已绑定剧目录用 `canvas get` 核对画布。用 `node list --key "<镜头 key>" --config` 只读回查配置，用 `schema get --command 'node create'` 查看生成参数。续查并下载已有生成使用 `node result --key "<镜头 key>" --out "<下载目录>"`，该命令会回写结果。
 
 | 制作阶段 | 接入方式 | 验收 |
 |---|---|---|
-| 3D 道具与场景参考 | 全能画布用 `model ls --type model3d` 查模式、纹理和视角槽。用 `node create model3d` 或 `node edit model3d` 准备文生、图生或加纹理。已有本地模型可先用 `resource upload --file 文件 --dry-run` 预检。 | 已查询模型目录并本地预检文生与上传。镜头交接采用审定的渲染视图；3D 原件另存。 |
+| 3D 道具与场景参考 | 全能画布用 `model ls --type model3d` 查模式、纹理和视角槽。用 `node create model3d` 或 `node edit model3d` 准备文生、图生或加纹理。1.5.2 本地模型上传使用自包含的 GLB，先以 `resource upload --type model3d --file 模型.glb --dry-run` 预检。 | 1.5.2 使用 GLB 和 OBJ 样本核对了上传预检，GLB 通过。镜头交接采用审定的渲染视图，3D 原件另存。 |
 | 视频译制 | 全能画布用 `node translate video inspect --project-id 画布UUID --node-id 源节点` 查源片与可选语种。对选定语言用 `node translate video` 加 `--target-language` 和 `--dry-run` 预检。实际译制按本操作授权，逐语种保留提交号。字幕附件用 `resource download 译版资源号 --project-id 画布UUID --attachment subtitle`。 | 已对已有成片节点实查可译性，返回 15 个可选目标语种；选用时重查当前地区和源片。出片后按语种核对音轨、字幕及剪点。 |
 | 短剧配音与图片档位 | 用 `jimeng-novel voice list --keyword 关键词` 找官方音色，按返回的 `speakers[].id` 为支持的 SeedAudio 1.5 配置 `--speaker`。图片推理档位从 `model describe` 读取，通过 `--param effort=档位` 设置，在同一节点核价。 | 实查音色目录。配音或图片生成随具体制作授权执行。 |
 | 图片背景选项 | 画布 CLI 用 `model <模型 ID> --type image --format json` 查询模式参数。模型明确列出可用值时，用 `node create image` 或 `node edit image` 的 `--background <spec-value>`。省略时创建按模型规格处理，编辑保留旧值。 | 1.4.2 的命令契约已声明参数。本轮逐一查询当前账号的 14 个图片模型，目录未返回可用背景值。 |

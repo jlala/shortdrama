@@ -274,8 +274,8 @@ python3 pipeline.py --project-dir runs/coffee-pipeline --episode E01 plan
 | --- | --- |
 | [`production.py`](production.py) | 本地导入、分镜导出、预演、粗剪和打包。 |
 | [`workflow.py`](workflow.py) | 按镜头表处理平台适配、预算、提交、恢复和选用。 |
-| 即梦短剧 CLI | 本机命令 `jimeng-novel`，2026-12-04 核验为 **1.0.14**，配套 Skill 为 `jimeng-drama`。[命令与检查](#即梦短剧-cli当前入口) |
-| 即梦全能画布 CLI | 项目内命令 `.tools/bin/dreamina-canvas`，本机核验为 **1.5.1**。[命令与检查](#即梦画布-cli当前入口) |
+| 即梦短剧 CLI | 本机命令 `jimeng-novel`，2026-12-10 核验为 **1.0.16**，配套 Skill 为 `jimeng-drama`。[命令与检查](#即梦短剧-cli当前入口) |
+| 即梦全能画布 CLI | 项目内命令 `.tools/bin/dreamina-canvas`，2026-12-10 核验为 **1.5.2**。[命令与检查](#即梦画布-cli当前入口) |
 
 本地制作工具使用 Python 3.9+ 标准库。媒体处理需要 `ffmpeg` 和 `ffprobe`，macOS 临时旁白使用系统 `say`。
 
@@ -370,7 +370,7 @@ python3 production.py audit --kind comic /absolute/path/episode01.mp4 /absolute/
 
 ## 即梦画布 CLI：当前入口
 
-当前独立工具为 `.tools/bin/dreamina-canvas` **1.5.1**（public / cn）。先查实际版本、命令契约、认证与模型目录：
+当前独立工具为 `.tools/bin/dreamina-canvas` **1.5.2**（public / cn）。先查实际版本、命令契约、认证与模型目录：
 
 ```bash
 .tools/bin/dreamina-canvas --version
@@ -392,7 +392,7 @@ python3 production.py audit --kind comic /absolute/path/episode01.mp4 /absolute/
 
 ## 即梦短剧 CLI：当前入口
 
-`jimeng-novel` **1.0.14** 供短剧目录和分集自动化调用。美术定稿后批量绑定角色、场景和道具图，镜头预演通过后按完整生成配置批量建卡，回读核对首尾帧、参考顺序和报价。`workflow.py` 的画布适配器使用 `dreamina-canvas`。
+`jimeng-novel` **1.0.16** 供短剧目录和分集自动化调用。美术定稿后批量绑定角色、场景和道具图，镜头预演通过后按完整生成配置批量建卡，回读核对首尾帧、参考顺序和报价。`workflow.py` 的画布适配器使用 `dreamina-canvas`。
 
 ```bash
 jimeng-novel version
