@@ -484,11 +484,6 @@ def validate(directory, project, state, ep, role, path, graph_check, repair=None
         video = project_file(directory, data.get("video"))
         subtitles = project_file(directory, data.get("subtitles"), allow_empty=True)
         timeline = project_file(directory, data.get("timeline"))
-        timeline_data = core.read_json(timeline)
-        fragments = timeline_data.get("sources") or timeline_data.get("cuts")
-        if (timeline_data.get("episode_id") != ep or not isinstance(fragments, list) or not fragments
-                or any(not isinstance(f, dict) for f in fragments)):
-            raise Error("Timeline must identify this episode and its sources or cuts")
         if video.suffix.lower() != ".mp4" or subtitles.suffix.lower() != ".srt":
             raise Error("Editing handoff requires an MP4 candidate and SRT sidecar")
         captions = subtitles.read_text(encoding="utf-8-sig").strip()
@@ -499,6 +494,13 @@ def validate(directory, project, state, ep, role, path, graph_check, repair=None
         refs = [file_ref(f) for f in (video, subtitles, timeline)]
         if refs[0]["sha256"] != info["sha256"]:
             raise Error("Edited video changed during technical inspection")
+        _, sheet = core.load_inputs(directory, ep)
+        audit = finecut.audit_candidate(directory, sheet, state, delivery, timeline, info)
+        finecut.require_approved_cut(audit)
+        media.verified(refs[2])
+        existing = {(r["file"], r["sha256"]) for r in refs}
+        for file, sha in sorted({(r["file"], r["sha256"]) for r in audit["cuts"]} - existing):
+            refs.append({"file": file, "sha256": sha})
         return {"video": str(video), "video_sha256": info["sha256"], "frames": info["video_frames"],
                 "seconds": info["duration"], "subtitles": str(subtitles), "timeline": str(timeline)}, refs
     candidate = accepted["film-editor"]["details"]

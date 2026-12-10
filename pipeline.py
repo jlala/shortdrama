@@ -464,6 +464,46 @@ def recover(directory, project, state, keys=None):
     return {"items": items, "errors": errors}
 
 
+def audit_final_pictures(directory, state, ep, info, flow):
+    sheet_path = core.episode_path(directory, ep)
+    if sheet_path.is_file():
+        _, sheet = core.load_inputs(directory, ep)
+    else:
+        root_sheet = directory / "shots.json"
+        sheet = core.read_json(root_sheet) if root_sheet.is_file() else {}
+        if sheet.get("episode_id") != ep:
+            if flow:
+                raise Error("Missing shot sheet for " + ep)
+            return None  # Historical master imports without a production sheet.
+        core.validate_inputs(core.read_json(directory / "project.json"), sheet, ep)
+
+    if flow:
+        editor = flow["accepted"].get("film-editor", {})
+        details = editor.get("details", {})
+        delivery = flow.get("delivery")
+        if not delivery or not details.get("timeline") or details.get("video_sha256") != info["sha256"]:
+            raise Error("Missing exact editor timeline or review package for this candidate")
+        timeline = (directory / details["timeline"]).resolve()
+        ref = next((r for r in editor.get("references", []) if (directory / r["file"]).resolve() == timeline), None)
+        if not ref:
+            raise Error("Editor timeline has no signed file reference")
+        signed = {"file": str(timeline), "sha256": ref["sha256"]}
+        media.verified(signed)
+        report = finecut.audit_candidate(directory, sheet, state, delivery, timeline, info)
+        media.verified(signed)
+        return report
+
+    for delivery in state.get("assemblies", {}).values():
+        if delivery.get("episode_id") != ep:
+            continue
+        folder = Path(delivery["directory"])
+        manifest = folder / "manifest.json"
+        if (manifest.is_file() and core.sha256(manifest) == delivery["manifest_sha256"]
+                and core.read_json(manifest)["files"].get("video.mp4") == info["sha256"]):
+            return finecut.audit_candidate(directory, sheet, state, delivery, folder / "render.json", info)
+    raise Error("Candidate has no approved picture timeline or exact registered rough-cut package")
+
+
 def final_record(directory, state, episode_id, version, file, note, repair=None):
     core.identifier(episode_id, "episode")
     core.identifier(version, "version")
@@ -497,6 +537,10 @@ def final_record(directory, state, episode_id, version, file, note, repair=None)
     info = media.inspect_media(file, "video", decode=True, count_frames=True)
     if not info.get("video_frames"):
         raise Error("Cannot locate the final frame")
+    if repair is None:
+        picture_audit = audit_final_pictures(directory, state, episode_id, info, flow)
+        if picture_audit is not None:
+            finecut.require_approved_cut(picture_audit)
     entry = {"version": version, "file": str(file.resolve()), "sha256": info["sha256"],
              "frames": info["video_frames"], "last_frame": info["video_frames"] - 1, "seconds": info["duration"], "note": note}
     if flow is not None and accepted.get("dialogue"):
@@ -541,18 +585,76 @@ def final_record(directory, state, episode_id, version, file, note, repair=None)
                 opening_updates=handoffs.opening_updates(state,episode_id))
 
 
+def final_files_match(directory, entry):
+    refs = [
+        {"file": entry["file"], "sha256": entry["sha256"]},
+        {"file": entry["tail"], "sha256": entry["tail_sha256"]},
+    ]
+    attachments = entry.get("dialogue", {})
+    refs.extend(attachments[k] for k in ("report", "subtitles") if k in attachments)
+    for ref in refs:
+        path = directory / ref["file"]
+        if not path.is_file() or core.sha256(path) != ref["sha256"]:
+            return False
+    return True
+
+
+def plan_final_status(directory, state, ep):
+    version = state.get("current_final", {}).get(ep)
+    if version is None:
+        return None
+    entry = state["finals"][ep][version]
+    final = {k: entry[k] for k in ("file", "frames", "seconds", "last_frame")}
+    final.update(version=version, verified=final_files_match(directory, entry))
+    stamp = state.get("episode_handoffs", {}).get(ep, {}).get(version)
+    if not stamp:
+        final["handoff"] = {"status": "missing"}
+        return final
+    handoff = {"file": stamp["file"], "status": "needs_check"}
+    if stamp.get("summary"):
+        handoff["summary"] = stamp["summary"]
+    try:
+        package = handoffs.read(stamp, verify_assets=False)
+        if ((package["episode_id"], package["version"]) != (ep, version)
+                or package["video"]["sha256"] != entry["sha256"]
+                or (package["tail"]["sha256"], package["tail"]["frame"]) != (entry["tail_sha256"], entry["last_frame"])
+                or package["frames"] != entry["frames"]):
+            raise Error("交接单与当前定稿或实际末帧不一致")
+    except (Error, OSError, KeyError, TypeError) as exc:
+        handoff["reason"] = str(exc)
+    else:
+        handoff["status"] = "verified"
+    final["handoff"] = handoff
+    return final
+
+
+def add_plan_status(directory, state, plan, *, check_canvas=False):
+    ep = plan["episode_id"]
+    active = {row["shot"].rsplit("@", 1)[0]: row["shot"] for row in plan["items"]}
+    registered = {key: node for key, node in state.get("video_nodes", {}).items()
+                  if node.get("episode_id") == ep and node.get("node_id")}
+    plan["final"] = plan_final_status(directory, state, ep)
+    plan["superseded_nodes"] = []
+    for key in sorted(registered):
+        replacement = active.get(key.rsplit("@", 1)[0])
+        if replacement and replacement != key:
+            plan["superseded_nodes"].append({
+                "shot": key, "replacement": replacement,
+                "has_local_operation": key in state["operations"],
+            })
+    if check_canvas:
+        readback = canvas_video.read_plan_nodes(directory, registered)
+        plan["canvas_readback"] = [
+            dict(readback[key], shot=key, in_edit_order=key in active.values()) for key in sorted(readback)
+        ]
+    return plan
+
+
 def overview(directory, project, state):
     finals = {}
     for ep, version in state.get("current_final", {}).items():
         entry = state["finals"][ep][version]
-        file = Path(entry["file"])
-        tail = Path(entry["tail"])
-        attachments = entry.get("dialogue", {})
-        subtitle_files = [attachments[k] for k in ("report", "subtitles") if k in attachments]
-        finals[ep] = dict(entry, verified=file.is_file() and core.sha256(file) == entry["sha256"]
-                          and tail.is_file() and core.sha256(tail) == entry["tail_sha256"]
-                          and all(Path(r["file"]).is_file() and core.sha256(Path(r["file"])) == r["sha256"]
-                                  for r in subtitle_files))
+        finals[ep] = dict(entry, verified=final_files_match(directory, entry))
     accounts = {}
     for key, record in state["operations"].items():
         unit = record.get("generator", "dreamina")
@@ -950,6 +1052,9 @@ def brief_output(directory, ep, result):
         for item in plan["items"]:
             by_status.setdefault(item["status"], []).append(item["shot"])
         brief["shots"] = by_status
+        for field in ("final", "superseded_nodes", "canvas_readback"):
+            if field in plan:
+                brief[field] = plan[field]
     scope = ep or result.get("episode_id") or packet.get("inputs", {}).get("episode") or "_project"
     brief["full_result"] = roles.context_ref(directory, scope, result)
     return brief
@@ -1255,6 +1360,8 @@ def main(argv=None):
     sub.add_parser("overview", help="Read pinned finals and original tasks across episodes")
     sub.add_parser("usage", help="Read token counts reported by CLI role calls for --episode")
     plan_cmd = sub.add_parser("plan", help="Read shooting readiness without submitting")
+    plan_cmd.add_argument("--check-canvas", action="store_true", help="Read live status for registered short-drama video nodes")
+    sub.add_parser("verify-final", help="Read-only check of the pinned episode's picture sources and frame ranges")
     sub.add_parser("resume", help="Recover original tasks across the project")
     audit = sub.add_parser("audit-credits", help="Read billing history for one original short-drama run")
     audit.add_argument("--shot", required=True, help="shot@revision")
@@ -1394,6 +1501,20 @@ def main(argv=None):
             result = run_role(directory, args.episode, args.repair, provider=args.provider)
         elif args.command == "overview":
             result = overview(directory, project, core.load_state(directory, project))
+        elif args.command == "verify-final":
+            core.identifier(args.episode, "episode")
+            state = core.load_state(directory, project)
+            version = state.get("current_final", {}).get(args.episode)
+            final = state.get("finals", {}).get(args.episode, {}).get(version)
+            if not final:
+                raise Error("No pinned final for " + args.episode)
+            info = media.inspect_media(directory / final["file"], "video", decode=True, count_frames=True)
+            if (info["sha256"], info["video_frames"]) != (final["sha256"], final["frames"]):
+                raise Error("Pinned master differs from its recorded file or frame count")
+            result = audit_final_pictures(directory, state, args.episode, info, roles.order(state, args.episode))
+            if result is None:
+                raise Error("Archived master has no production shot sheet")
+            result["version"] = version
         elif args.command == "audit-credits":
             result = novel_batch.audit_credits(directory, core.load_state(directory, project), args.shot, args.date)
         elif args.command in ("review-queue", "episode-report"):
@@ -1417,7 +1538,9 @@ def main(argv=None):
             result = roles.episode_usage(directory, args.episode)
         elif args.command == "plan":
             project, episode = core.load_inputs(directory, args.episode)
-            result = build_plan(directory, project, episode, core.load_state(directory, project))
+            state = core.load_state(directory, project)
+            result = add_plan_status(directory, state, build_plan(directory, project, episode, state),
+                                     check_canvas=args.check_canvas)
         else:
             with core.project_lock(directory):
                 project = core.read_json(directory / "project.json")
@@ -1542,7 +1665,7 @@ def main(argv=None):
                 result["dialogue_audit"] = stamp
         display = brief_output(directory, args.episode, result) if getattr(args, "brief_output", False) else result
         print(json.dumps(display, ensure_ascii=False, indent=2))
-        return 2 if result.get("errors") else 0
+        return 2 if result.get("errors") or (args.command == "verify-final" and not result["passed_checks"]) else 0
     except (Error, OSError, ValueError, subprocess.TimeoutExpired) as exc:
         print("pipeline: " + str(exc), file=sys.stderr)
         return 2

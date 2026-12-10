@@ -84,6 +84,61 @@ class PipelineTests(unittest.TestCase):
         del self.shots[0]["schedule"]
         self.assertNotIn("A@v01", pipe.build_plan(self.root, self.project, self.ep, self.state)["ready"])
 
+    def test_plan_checks_canvas_and_exact_final_handoff_without_writing_state(self):
+        video = self.root / "final.mp4"
+        video.write_bytes(b"test final")
+        tail = self.root / "tail.png"
+        tail.write_bytes(b"test tail")
+        final = {
+            "file": str(video), "sha256": core.sha256(video), "frames": 48, "seconds": 2,
+            "tail": str(tail), "tail_sha256": core.sha256(tail), "last_frame": 47,
+        }
+        handoff = self.root / "handoff.json"
+        media.write_json(handoff, {
+            "episode_id": "E01", "version": "v03", "frames": 48,
+            "video": {"file": str(video), "sha256": final["sha256"]},
+            "tail": {"file": str(tail), "sha256": final["tail_sha256"], "frame": 47},
+        })
+        self.state["current_final"] = {"E01": "v03"}
+        self.state["finals"] = {"E01": {"v03": final}}
+        self.state["episode_handoffs"] = {"E01": {"v03": {
+            "episode_id": "E01", "version": "v03", "file": str(handoff), "sha256": core.sha256(handoff),
+        }}}
+        binding = {"project_id": "123", "team_id": "0"}
+        self.state["video_nodes"] = {
+            "A@v00": dict(binding, episode_id="E01", node_id="41", key="E01/A-old"),
+            "A@v01": dict(binding, episode_id="E01", node_id="42", key="E01/A"),
+            "B@v00": dict(binding, episode_id="E02", node_id="43", key="E02/B-old"),
+        }
+        core.write_state(self.root, self.state)
+        saved = (self.root / "state.json").read_bytes()
+        rows = [
+            {"nodeId": "41", "key": "E01/A-old", "type": "video", "status": "ready", "state": {"status": "ready"}},
+            {"nodeId": "42", "key": "E01/A", "type": "video", "status": "succeeded",
+             "state": {"status": "succeeded", "runId": "run", "selectedAssetId": "asset"}},
+        ]
+        with patch("novel_batch.call", return_value=self.envelope("node list", rows)) as call:
+            local = self.cli("plan")
+            call.assert_not_called()
+            live = self.cli("plan", "--check-canvas")
+            call.assert_called_once_with(self.root, "123", "0", [
+                "node", "list", "--type", "video", "--config", "--limit", "100",
+                "--key", "E01/A-old", "--key", "E01/A",
+            ])
+        self.assertNotIn("canvas_readback", local)
+        self.assertEqual(live["superseded_nodes"], [
+            {"shot": "A@v00", "replacement": "A@v01", "has_local_operation": False},
+        ])
+        self.assertEqual([(row["shot"], row["status"], row["in_edit_order"], row["has_run"])
+                          for row in live["canvas_readback"]],
+                         [("A@v00", "ready", False, False), ("A@v01", "succeeded", True, True)])
+        self.assertEqual(live["ready"], local["ready"])
+        self.assertTrue(live["final"]["verified"])
+        self.assertEqual(live["final"]["handoff"]["status"], "verified")
+        handoff.write_text("{}")
+        self.assertEqual(self.cli("plan")["final"]["handoff"]["status"], "needs_check")
+        self.assertEqual((self.root / "state.json").read_bytes(), saved)
+
     def test_missing_cli_dependency_reports_repair_on_partial_calls(self):
         payload = {"status":"error", "error":{"code":"DEPENDENCY_MISSING"}}
         with patch("novel_batch.subprocess.run") as run:

@@ -18,6 +18,42 @@ def enabled(directory, project):
                   or re.fullmatch(r"[0-9]+", str(project.get("canvas_project_id", ""))) is not None))))
 
 
+def read_plan_nodes(directory, records):
+    """Read registered nodes in their recorded canvas and space."""
+    groups = {}
+    for shot, record in records.items():
+        project = art.decimal_id(record.get("project_id"), "canvas project ID")
+        team = art.decimal_id(record.get("team_id"), "canvas team ID")
+        node = art.decimal_id(record.get("node_id"), "video node ID")
+        key = record.get("key")
+        if not isinstance(key, str) or not key:
+            raise Error("Missing canvas node key: " + shot)
+        group = groups.setdefault((project, team), {})
+        if node in group:
+            raise Error("Duplicate canvas node in the shot ledger: " + shot)
+        group[node] = (shot, key)
+
+    result = {}
+    for (project, team), group in groups.items():
+        nodes = list(group)
+        for offset in range(0, len(nodes), 100):
+            batch = nodes[offset:offset + 100]
+            keys = {node: group[node][1] for node in batch}
+            observed = novel.read_video_nodes(directory, project, team, batch, keys)
+            for node in batch:
+                row = observed[node]
+                if row.get("type") != "video":
+                    raise Error("Unexpected canvas node type: " + group[node][0])
+                task = row.get("state") or {}
+                result[group[node][0]] = {
+                    "status": row.get("status"),
+                    "task_status": task.get("status"),
+                    "has_run": bool(task.get("runId")),
+                    "has_asset": bool(row.get("selectedAssetId") or task.get("selectedAssetId")),
+                }
+    return result
+
+
 def frame_sources(shot):
     schedule = shot.get("schedule") or {}
     after = schedule.get("after", [])

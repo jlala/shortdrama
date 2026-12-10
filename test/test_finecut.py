@@ -55,3 +55,18 @@ class TimelineMediaTests(unittest.TestCase):
         audio_ref["samples"] = [0,11025]
         with self.assertRaisesRegex(core.WorkflowError,"differ in duration"):
             cut.plan(timeline,bank,self.rough)
+
+    def test_picture_plan_requires_every_current_shot_and_rejects_an_old_primary_revision(self):
+        episode = {
+            "shots": [{"shot_id": "A", "revision": "v02"}, {"shot_id": "A", "revision": "v01"},
+                      {"shot_id": "B", "revision": "v01"}],
+            "edit_order": ["A@v02", "B@v01"],
+        }
+        used = {key: {"shot": key, "tracks": ["video", "audio"]}
+                for key in ("A@v01", "A@v02", "B@v01")}
+        cuts = [{"video": {"source": key}} for key in ("A@v02", "B@v01", "A@v02")]
+        cut.check_picture_plan(cuts, used, episode)
+        with self.assertRaisesRegex(core.WorkflowError, "Missing picture cuts.*B@v01"):
+            cut.check_picture_plan(cuts[:1], used, episode)
+        with self.assertRaisesRegex(core.WorkflowError, "A@v01.*outside edit_order"):
+            cut.check_picture_plan([{"video": {"source": "A@v01"}}, cuts[1]], used, episode)

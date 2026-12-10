@@ -206,6 +206,8 @@ python3 pipeline.py --project-dir 项目目录 --episode E01 episode-report
 
 `episode-report` 按生成入口列出镜头净扣、预留和待结算项，分别统计签收秒数和锁版精剪时间线中的实际音画帧。历史记录缺少到片时间、定稿或时间线签收时，对应指标留空；人工分钟另列未填停点数。每分钟净积分以当前定稿时长和本集能归属的执行账为口径。
 
+收工或续作前可用 `python3 pipeline.py --project-dir 项目目录 --episode E01 plan --check-canvas` 一次核对排拍、旧版本节点及当前锁版与交接单。默认 `plan` 只读本地资料。加 `--check-canvas` 后按台账中的画布、空间和节点 key 查询即梦状态，标明节点版本是否进入当前剪辑顺序，以及是否已有运行和素材。
+
 这些入口使用 Python 标准库、FFmpeg 和 ffprobe。审片交付为 JSON、PNG 和可直接播放的 MP4，可离线查看。渲染宫格和对照片需要带 `drawtext` 的 FFmpeg，烧字幕还需要 `subtitles` 和思源黑体 SC 或 Noto Sans CJK SC。可用 `SHORTDRAMA_FFMPEG`、`SHORTDRAMA_FFPROBE` 指定可执行文件，`SHORTDRAMA_SOURCE_HAN_FONT` 指定已安装的思源黑体 SC 字体文件。
 
 ### 只修一句对白
@@ -234,7 +236,8 @@ python3 pipeline.py --project-dir 项目目录 --episode E01 --repair line-01 ad
 | 看排拍顺序 | `plan` | 逐镜列出可拍项、等待对象、在途任务及待复查原因。拍摄顺序可与剪辑顺序不同 |
 | 自动推进 | `advance --watch` | 恢复、排拍、授权内提交、审片交接和合成。也可单独使用 `dispatch`、`resume` 或 `assemble` |
 | 登记实片审阅 | `review --shot E01-SC01-SH001@v01 --decision approve --end-frame 96 --note "已回看动作和收音"` | 绑定实际候选文件、选用帧段及末帧。退回用 `revise` 作决定，再用 `production.py revise` 建新版本 |
-| 锁定整集 | `pin-final --version v01 --file out/final.mp4 --note "创作者已确认"` | 核验并记录成片校验值、实测时长、帧数和末帧图片。新导出的审片包与当前定稿可同时查看 |
+| 核验整集 | `verify-final` | 只读核对当前定稿的分镜版本、源文件 SHA-256、源帧和成片帧段。失败时列出缺项或冲突 |
+| 锁定整集 | `pin-final --version v01 --file out/final.mp4 --note "创作者已确认"` | 复核终剪使用的源件、帧段和审片结果，通过后登记成片校验值、实测时长、帧数和实际末帧 |
 
 以下示例在新运行目录中从一份 6 秒剧本开集。两个参数都放在子命令前，`--project-dir` 指向项目根目录，`--episode` 选该项目的一集。
 

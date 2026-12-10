@@ -142,6 +142,59 @@ class RoleFlowTests(unittest.TestCase):
         (d/"subtitles.srt").write_text("modified",encoding="utf-8")
         self.assertNotEqual(self.cli("advance", "--size", "64x96")["next_action"], "complete")
 
+    def test_external_picture_timeline_checks_each_cut_and_blocks_incomplete_historical_lock(self):
+        sheet = self.preproduce()
+        delivery = self.cli("advance", "--size", "64x96")["role_task"]["review_package"]
+        folder = Path(delivery["directory"])
+        master = folder / "video.mp4"
+        sha = core.sha256(master)
+        key = core.shot_key(sheet["shots"][0])
+        cut = {"shot": key, "source_file": "window.png", "source_frames": [0, 48], "output_frames": [0, 48]}
+        timeline = {"episode_id": "E01", "project_id": self.project["project_id"], "fps": 24, "frames": 48,
+                    "video_sha256": sha, "cuts": [cut]}
+        path = self.root / "timeline.json"
+        edit = {"video": str(master), "subtitles": str(folder / "subtitles.srt"), "timeline": str(path),
+                "base_manifest_sha256": delivery["manifest_sha256"], "edit_notes": "确认画面源件与帧段"}
+        for changes, error in [
+            ({"shot": "E01-S01@v02"}, "outside edit_order"),
+            ({"source_file": None}, "Missing source_file"),
+            ({"source_file": "."}, "Source file is missing"),
+            ({"source_file": str(master)}, "no matching approved file SHA-256"),
+            ({"source_frames": None}, "source_frames must be"),
+            ({"source_frames": [0, 49]}, "exceed the approved interval"),
+            ({"output_frames": [1, 48]}, "without gaps or overlaps"),
+        ]:
+            with self.subTest(changes=changes):
+                media.write_json(path, dict(timeline, cuts=[dict(cut, **changes)]))
+                self.submit("film-editor", edit, fail=error)
+        media.write_json(path, timeline)
+        self.submit("film-editor", edit)
+        self.submit("quality-reviewer", {"video_sha256": sha, "decision": "pass", "findings": [],
+                    "checks": {k: {"status": "pass", "evidence": "核对用例"} for k in
+                               ("story", "picture", "sound", "continuity", "delivery")}})
+
+        # A candidate signed before the new gate can have a valid checksum and an incomplete timeline.
+        state_path = self.root / "state.json"
+        saved = state_path.read_bytes()
+        state = core.load_state(self.root, self.project)
+        editor = state["role_workflows"]["E01"]["accepted"]["film-editor"]
+        bad = self.root / "historical-timeline.json"
+        media.write_json(bad, dict(timeline, cuts=[dict(cut, source_frames=None)]))
+        editor["details"]["timeline"] = str(bad)
+        editor["references"] = [roles.file_ref(bad) if r["file"] == str(path) else r for r in editor["references"]]
+        core.write_state(self.root, state)
+        self.cli("pin-final", "--version", "v01", "--file", str(master), "--note", "确认", fail="source_frames")
+        self.assertFalse(core.load_state(self.root, self.project).get("current_final"))
+        self.assertFalse((self.root / "media/finals").exists())
+
+        state_path.write_bytes(saved)
+        self.cli("pin-final", "--version", "v01", "--file", str(master), "--note", "确认")
+        before = state_path.read_bytes()
+        result = self.cli("verify-final")
+        self.assertTrue(result["passed_checks"])
+        self.assertEqual(result["cuts"][0]["source_frames"], [0, 48])
+        self.assertEqual(state_path.read_bytes(), before)
+
     def test_executable_fine_cut_through_editor_qc_and_pin(self):
         episode = self.preproduce(still=False, with_alternate=True)
         primary, alternate = episode["shots"]

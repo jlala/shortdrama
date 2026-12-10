@@ -71,14 +71,23 @@ def sources(episode, state, delivery):
     if rough["episode_id"] != ep or rough["project_id"] != episode["project_id"]:
         raise Error("Rough cut belongs to another project or episode")
     bank = {}
+    active = required_pictures(episode)
     for shot in episode["shots"]:
         key = core.shot_key(shot)
         review = state.get("reviews", {}).get(key, {})
         if review.get("decision") == "approve":
+            span = [review.get("start_frame"), review.get("end_frame")]
+            if not review.get("file") or not review.get("sha256") or not frame_range(span):
+                raise Error(key + ": approved take is missing its file, SHA-256 or frame range")
+            if key in active:
+                selected = state["selected"].get(shot["shot_id"], {})
+                if (selected.get("revision"), selected.get("sha256"), selected.get("file")) != (
+                        shot["revision"], review.get("sha256"), review.get("file")):
+                    raise Error(key + ": selected video differs from the approved take")
             tracks = ["video"] if review.get("has_audio") is False else ["video", "audio"]
             bank[key] = {"shot": key, "kind": "video", "tracks": tracks,
                          "file": review["file"], "sha256": review["sha256"], "review_id": review["id"],
-                         "frames": [review["start_frame"], review["end_frame"]]}
+                         "frames": span}
     for source in rough["sources"]:
         key = source["key"]
         info = source["media"]
@@ -128,6 +137,25 @@ def resolve(ref, track, bank, fps, clocks, used):
     return begin, end
 
 
+def required_pictures(episode):
+    return {core.shot_key(shot) for shot in core.batch_shots(episode)}
+
+
+def check_picture_plan(cuts, used, episode):
+    required = required_pictures(episode)
+    pictures = set()
+    for cut in cuts:
+        name = cut["video"]["source"]
+        source = used[name]
+        shot = source["shot"]
+        if shot in required:
+            pictures.add(shot)
+        elif source.get("tracks") != ["video"] or name == shot:
+            raise Error(shot + ": picture revision is outside edit_order")
+    if required - pictures:
+        raise Error("Missing picture cuts for edit_order: " + ", ".join(sorted(required - pictures)))
+
+
 def plan(timeline, bank, rough):
     ep, fps = rough["episode_id"], rough["fps"]
     if not isinstance(timeline, dict) or timeline.get("episode_id") != ep:
@@ -159,10 +187,157 @@ def plan(timeline, bank, rough):
             a, b = resolve(audio, "audio", bank, fps, clocks, used)
             if abs((b - a) - (end - start)) > Fraction(1, 2 * fps):
                 raise Error("Audio and picture intervals differ in duration at cut " + str(i))
-            row.update(audio=audio, source_audio_samples_48k=[round(a * RATE), round(b * RATE)])
+            first, last = round(a * RATE), round(b * RATE)
+            total_samples = row["output_samples"][1] - row["output_samples"][0]
+            row.update(audio=audio, source_audio_samples_48k=[first, last],
+                       audio_alignment_samples=total_samples - (last - first))
         ready.append(row)
         frame = stop
     return ready, used
+
+
+def frame_range(value):
+    return (isinstance(value, list) and len(value) == 2 and
+            all(type(n) is int for n in value) and 0 <= value[0] < value[1])
+
+
+def source_path(directory, name):
+    if not isinstance(name, str) or not name.strip():
+        raise Error("Missing source_file")
+    raw = Path(name)
+    path = (directory / raw).resolve()
+    if not path.is_file() and not raw.is_absolute() and raw.parts[:1] == (directory.name,):
+        path = (directory.parent / raw).resolve()
+    if not path.is_relative_to(directory) or not path.is_file():
+        raise Error("Source file is missing from the project: " + name)
+    return path
+
+
+def external_picture_cuts(directory, episode, timeline, bank, fps, master):
+    cuts = timeline.get("cuts")
+    if not isinstance(cuts, list) or not cuts:
+        raise Error("Final timeline needs picture cuts with shot, source_file, source_frames and output_frames")
+    required = required_pictures(episode)
+    problems, checked, pictures, sources_by_path, clocks = [], [], set(), {}, {}
+    end = 0
+    if timeline.get("video_sha256") != master["sha256"]:
+        problems.append("Timeline SHA-256 must identify the exact candidate video")
+    if timeline.get("fps") != fps or timeline.get("frames") != master["video_frames"]:
+        problems.append("Timeline fps or frame count differs from the edit or actual candidate")
+    for index, cut in enumerate(cuts, 1):
+        shot = cut.get("shot") if isinstance(cut, dict) else None
+        if not isinstance(shot, str) or shot not in required:
+            problems.append(f"Cut {index}: {shot or 'missing shot'} is outside edit_order")
+            continue
+        pictures.add(shot)
+        source, output = cut.get("source_frames"), cut.get("output_frames")
+        if not frame_range(output) or output[0] != end or output[1] > master["video_frames"]:
+            problems.append(shot + ": output_frames must continue the candidate without gaps or overlaps")
+        if frame_range(output):
+            end = output[1]
+        if not frame_range(source):
+            problems.append(shot + ": source_frames must be a nonempty half-open frame range")
+            continue
+        try:
+            path = source_path(directory, cut.get("source_file"))
+            if path not in sources_by_path:
+                sources_by_path[path] = core.sha256(path)
+            sha = sources_by_path[path]
+        except (Error, OSError) as exc:
+            problems.append(shot + ": " + str(exc))
+            continue
+        row = {"shot": shot, "file": str(path), "sha256": sha, "source_frames": source, "output_frames": output}
+        checked.append(row)
+        allowed = [r for r in bank.values() if r["shot"] == shot and "video" in r["tracks"] and r["sha256"] == sha]
+        if not allowed:
+            problems.append(shot + ": actual picture source has no matching approved file SHA-256")
+        elif not any(r["frames"][0] <= source[0] < source[1] <= r["frames"][1] for r in allowed):
+            problems.append(shot + ": source_frames exceed the approved interval")
+        if "source_sha256" in cut and cut["source_sha256"] != sha:
+            problems.append(shot + ": source_sha256 differs from the file on disk")
+        # A historical timeline can name an unregistered derivative. Check its actual frame range
+        # as evidence, while leaving its missing approval as a lock blocker.
+        try:
+            if not allowed or any(r["kind"] == "video" for r in allowed):
+                if path not in clocks:
+                    clocks[path] = media.frame_positions(path)
+                first, last = media.frame_interval(clocks[path], *source)
+                duration = last - first
+            else:
+                duration = Fraction(source[1] - source[0], fps)
+            speed = Fraction(str(cut.get("speed", 1)))
+            if speed <= 0:
+                raise ValueError()
+            if frame_range(output) and abs(round(duration * fps / speed) - (output[1] - output[0])) > 1:
+                problems.append(shot + ": source and output frame ranges differ at the declared speed")
+        except Error as exc:
+            problems.append(shot + ": " + str(exc))
+        except (ValueError, ZeroDivisionError):
+            problems.append(shot + ": speed must be a positive number")
+    if required - pictures:
+        problems.append("Missing picture cuts for edit_order: " + ", ".join(sorted(required - pictures)))
+    if end != master["video_frames"]:
+        problems.append("Output cuts do not cover the actual candidate frame count")
+    return checked, problems
+
+
+def audit_candidate(directory, episode, state, delivery, timeline_path, master):
+    bank, rough = sources(episode, state, delivery)
+    timeline = core.read_json(timeline_path)
+    if (timeline.get("episode_id"), timeline.get("project_id")) != (episode["episode_id"], episode["project_id"]):
+        raise Error("Timeline belongs to a different project or episode")
+    if not master.get("video_frames"):
+        raise Error("Cannot determine the candidate's actual frame count")
+    if timeline.get("base_manifest_sha256", delivery["manifest_sha256"]) != delivery["manifest_sha256"]:
+        raise Error("Timeline belongs to a different review package")
+    if timeline == rough:
+        if master["sha256"] != rough["video"]["sha256"] or rough["mode"] != "rough-cut":
+            raise Error("Only the exact rough-cut video may use the rough-cut render manifest")
+        required = required_pictures(episode)
+        keys = [r["key"] for r in rough["sources"]]
+        if len(keys) != len(required) or set(keys) != required:
+            raise Error("Rough-cut sources differ from edit_order")
+        checked = []
+        end = 0
+        for source in rough["sources"]:
+            key = source["key"]
+            ref = bank[key]
+            path = media.verified(ref)
+            if ref["kind"] == "video":
+                media.frame_interval(media.frame_positions(path), *ref["frames"])
+            stop = end + round(source["duration"] * rough["fps"])
+            checked.append({"shot": key, "file": str(path), "sha256": ref["sha256"], "source_frames": ref["frames"],
+                            "output_frames": [end, stop]})
+            end = stop
+        if end != master["video_frames"]:
+            raise Error("Rough-cut source ranges do not match the candidate frame count")
+        problems = []
+    elif isinstance(timeline.get("timeline"), dict):
+        cuts, used = plan(timeline["timeline"], bank, rough)
+        check_picture_plan(cuts, used, episode)
+        files = core.read_json(timeline_path.with_name("receipt.json")).get("files", {})
+        if (not isinstance(files, dict) or files.get("timeline.json") != core.sha256(timeline_path)
+                or files.get("video.mp4") != master["sha256"]
+                or timeline.get("cuts") != cuts or timeline.get("sources") != used
+                or timeline.get("fps") != rough["fps"]
+                or timeline.get("frames") != master["video_frames"]
+                or cuts[-1]["output_frames"][1] != master["video_frames"]):
+            raise Error("Fine-cut timeline does not match the approved files, frame ranges or candidate")
+        checked = [
+            {"shot": used[cut["video"]["source"]]["shot"], "file": used[cut["video"]["source"]]["file"],
+             "sha256": used[cut["video"]["source"]]["sha256"], "source_frames": cut["video"]["frames"],
+             "output_frames": cut["output_frames"]} for cut in cuts
+        ]
+        problems = []
+    else:
+        checked, problems = external_picture_cuts(directory, episode, timeline, bank, rough["fps"], master)
+    return {"episode": episode["episode_id"], "frames": master["video_frames"], "cuts": checked,
+            "problems": problems, "passed_checks": not problems}
+
+
+def require_approved_cut(report):
+    if report["problems"]:
+        raise Error("Picture timeline check failed: " + " | ".join(report["problems"]))
 
 
 def render_picture(source, span, count, width, height, fps, target):
@@ -205,7 +380,6 @@ def write_sound(row, used, decoded, temp, output):
         raise Error("Incomplete source audio")
     output.write(sound)
     output.write(bytes((count - take) * STRIDE))
-    row["audio_alignment_samples"] = count - (end - first)
 
 
 def compose(folder, cuts, used, rough):
@@ -260,6 +434,7 @@ def render(directory, project, episode, state, delivery, edit):
         timeline = core.read_json(path)
     bank, rough = sources(episode, state, delivery)
     cuts, used = plan(timeline, bank, rough)
+    check_picture_plan(cuts, used, episode)
     if "sources" in edit and edit["sources"] != used:
         raise Error("Source versions differ from the saved fine cut")
     base = delivery["manifest_sha256"]
