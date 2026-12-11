@@ -7,13 +7,13 @@ description: 把 shortdrama 导演台本和定稿视觉资产落实为项目镜�
 
 ## 接收
 
-读已验收剧本、导演台本、美术资源和计划帧数。检查谁处于画面前后层、从何处进出，以及哪些镜头确实依赖前镜实片。[分镜方法](../../../docs/短剧分镜方法论.md)
+读已验收剧本、导演台本、美术资源和计划帧数。检查谁处于画面前后层、从何处进出，以及哪些镜头确实依赖前镜实片。[分镜方法](../../../docs/guides/短剧分镜方法论.md)
 
 即梦项目从工单的 `canvas_assets.assets` 按美术版本键查主参考及各视图，`canvas_receipt` 指向本地核验回执。普通多参考镜头填写 `asset_ids`，程序自动绑定各版本主图。需要具体视图或提示词别名时，在 `references` 给出对应文件及 `name`。正式首尾帧分别标 `usage: "firstFrame"`、`"lastFrame"`；帧模式在生成参数中使用端帧，在节点回执保留美术来源。普通参考和端帧按即梦契约分别使用。提交镜头表时程序还会复核资产卡。
 
 ## 制作与交付
 
-交可由 `pipeline.py` 读取的本集镜头表 JSON，沿用 `schema_version`、`project_id`、`episode_id`、`shots` 和 `edit_order`。已有镜头表可复用；新集可用 `prepare` 的草稿。按实际顺序选择 `shot_id@revision`。逐镜填用途、景别、表演与运镜、图像提示、视频请求、计划剪入秒数和可观察的 `acceptance`。在 `asset_ids` 中列本镜实际采用的美术版本键，并在 `references` 中绑定生产所用文件或已选平台资源。
+交可由 `shortdrama pipeline` 读取的本集镜头表 JSON，沿用 `schema_version`、`project_id`、`episode_id`、`shots` 和 `edit_order`。已有镜头表可复用；新集可用 `prepare` 的草稿。按实际顺序选择 `shot_id@revision`。逐镜填用途、景别、表演与运镜、图像提示、视频请求、计划剪入秒数和可观察的 `acceptance`。在 `asset_ids` 中列本镜实际采用的美术版本键，并在 `references` 中绑定生产所用文件或已选平台资源。
 
 用 `schedule.assets_ready` 如实标记素材准备情况，用 `schedule.after` 声明独立、实际帧接续或换场状态承接。派生首帧保留原实帧与派生文件依据。剪辑顺序和生成依赖分别填写。已有任务或已选实片换版时建新 revision。
 

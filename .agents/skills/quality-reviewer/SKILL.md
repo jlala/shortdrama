@@ -25,7 +25,7 @@ description: 按总导演给定的范围审查 shortdrama 单镜、整集或单�
 
 ## 审查与交付
 
-单镜按原速观看、试听，有遮挡或道具交接时从起势逐帧检查到下一镜重新可辨。用既有 `pipeline.py review` 登记 `approve` 或 `revise`、源文件半开帧区间和具体依据。任务单列出的每镜可单独放行。
+单镜按原速观看、试听，有遮挡或道具交接时从起势逐帧检查到下一镜重新可辨。用既有 `PYTHONPATH=src python3 -m shortdrama pipeline review` 登记 `approve` 或 `revise`、源文件半开帧区间和具体依据。任务单列出的每镜可单独放行。
 
 在 `shot_review` 工单中只对实际看过的那一条候选作决定，核对镜号、文件哈希与已有的原任务号、帧数。通过时写成片实际保留范围；退回时写问题所在范围、发生了什么、希望怎样修。某条拍摄只有声音或画面的一段值得保留时，在同一决定附 `usable_tracks`。每项填 `track`（`audio` 或 `video`）、源文件 `start_frame`、`end_frame` 和 `note`，说明实际听到或看到的依据。整体退修与单轨选用可同时记录。其他镜头可分别完成审片。需要补看或补听时记录缺项。
 
@@ -39,7 +39,7 @@ description: 按总导演给定的范围审查 shortdrama 单镜、整集或单�
 
 有 `dialogue_audit` 时，打开其 `subtitles` 和 `report` 对照定剪混音。按 `issues` 中的 `listen_ms` 回听，核实漏句、错词、人名及额外话语。说话人是剧本署名，角色归属要带画查。漏句只有相邻线索；回听确有台词才补实际起止。局部工单先核对 `scope_ms`，再听两端 `context`。`reference_kind=brief_only` 时须对照委托简报，在 line 检查写明目标语句和实际听感。候选声音或字幕有调整后使用当前报告。
 
-在原审片 JSON 加 `dialogue_review.report_sha256` 和逐项 `items`。每项给工单中的 `id`、听到的证据 `evidence` 和决定。认可现场说法用 `as_heard`。识别误差用 `correct_caption`，给 `cues` 数组，每句填绝对 `start_ms`、`end_ms`、`text`。实片需要补说或改音用 `revise_audio` 并在 `findings` 指明剪辑位置和修法。通过前逐项复听，确认校订 SRT 对应本次视频。[交付示例](../../../docs/workflow-execution-spec.md#定剪对白审片)
+在原审片 JSON 加 `dialogue_review.report_sha256` 和逐项 `items`。每项给工单中的 `id`、听到的证据 `evidence` 和决定。认可现场说法用 `as_heard`。识别误差用 `correct_caption`，给 `cues` 数组，每句填绝对 `start_ms`、`end_ms`、`text`。实片需要补说或改音用 `revise_audio` 并在 `findings` 指明剪辑位置和修法。通过前逐项复听，确认校订 SRT 对应本次视频。[交付示例](../../../docs/workflow/workflow-execution-spec.md#定剪对白审片)
 
 ## 验收与去向
 
