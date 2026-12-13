@@ -527,6 +527,22 @@ def run_shot(directory, project, state, shot):
     return record
 
 
+def audit_download(directory, state, record, *, fresh=False):
+    """Commit the download first so an interrupted local scan never repeats provider work."""
+    from shortdrama.media import visual_audit
+
+    if fresh:
+        record["visual_audit"] = {"status": "pending", "video_sha256": record["sha256"]}
+        write_state(directory, state)
+    if record.get("visual_audit", {}).get("status") == "pending":
+        record["visual_audit"] = visual_audit.inspect_candidate(
+            directory, record["file"], record["sha256"], record.get("input", {}),
+            state=state, episode=record.get("episode_id"),
+        )
+        write_state(directory, state)
+    return record
+
+
 def resume_shot(directory, state, shot):
     # Recovery remains available when inputs changed: never create a new submission.
     record = state["operations"].get(shot_key(shot))
@@ -535,7 +551,7 @@ def resume_shot(directory, state, shot):
     if record.get("phase") == "downloaded":
         path = Path(record.get("file") or "")
         if path.is_file() and sha256(path) == record.get("sha256"):
-            return record
+            return audit_download(directory, state, record)
     data = call_cli(directory, ["operation", "status", record["submit_id"],
                                "--project-id", record["project_id"]])
     if data.get("operationRef") != record["submit_id"]:
@@ -579,8 +595,7 @@ def resume_shot(directory, state, shot):
     record.setdefault("downloaded_at", timestamp())
     record.update(phase="downloaded", file=str(destination.resolve()), sha256=checksum,
                   size=destination.stat().st_size, playback_review="pending")
-    write_state(directory, state)
-    return record
+    return audit_download(directory, state, record, fresh=True)
 
 
 KLING_SLOTS = ["first_image", "tail_image"] + ["keyframe_{}".format(n) for n in range(1, 11)]
@@ -1017,7 +1032,7 @@ def kling_resume(directory, state, shot):
     if record.get("phase") == "downloaded":
         path = Path(record.get("file") or "")
         if path.is_file() and sha256(path) == record.get("sha256"):
-            return record
+            return audit_download(directory, state, record)
     body = call_kling(["query_tasks", record["generation_id"]])
     status = str(body.get("status", "")).lower()
     record["task_status"] = status
@@ -1057,8 +1072,7 @@ def kling_resume(directory, state, shot):
                   length_check="content_length" if declared is not None else "not_declared",
                   watermark="none" if works[0].get("urlWithoutWatermark") else "unknown",
                   playback_review="pending")
-    write_state(directory, state)
-    return record
+    return audit_download(directory, state, record, fresh=True)
 
 
 JIMENG_COMMANDS = {"jimeng_frames": "frames2video", "jimeng_i2v": "image2video"}
@@ -1257,7 +1271,7 @@ def jimeng_resume(directory, state, shot):
     if record.get("phase") == "downloaded":
         path = Path(record.get("file") or "")
         if path.is_file() and sha256(path) == record.get("sha256"):
-            return record
+            return audit_download(directory, state, record)
     output_dir = directory / "outputs" / shot_key(shot) / (record["generation_id"] + "-" + uuid.uuid4().hex[:8])
     output_dir.mkdir(parents=True)
     task = jimeng_task(call_jimeng(["query_result", "--submit_id", record["generation_id"],
@@ -1280,8 +1294,7 @@ def jimeng_resume(directory, state, shot):
     record.update(phase="downloaded", resource_id=record["generation_id"], file=str(files[0].resolve()),
                   sha256=sha256(files[0]), size=files[0].stat().st_size, watermark="unknown",
                   playback_review="pending")
-    write_state(directory, state)
-    return record
+    return audit_download(directory, state, record, fresh=True)
 
 
 def select_result(directory, state, shot, note):
@@ -1365,6 +1378,7 @@ def execute_batch(command, directory, project, episode, state):
         except WorkflowError as exc:
             raise WorkflowError("Batch stopped at {} after {} processed item(s): {}".format(key, len(results), exc))
         results.append({"shot": key, "status": "processed", "phase": result.get("phase"),
+                        "visual_audit": result.get("visual_audit"),
                         "file": result.get("file"), "submit_id": result.get("submit_id")})
     return {"command": command, "items": results}
 

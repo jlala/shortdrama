@@ -313,7 +313,7 @@ def script_beats(script):
             if mode is not None and mode != kind:
                 raise Error("Use one scene heading format per script")
             mode = kind
-            scene = {"title": title, "weight": weight, "shots": []}
+            scene = {"title": title, "weight": weight, "shots": [], "script_line": number}
             scenes.append(scene)
         elif line.startswith("分镜节拍："):
             if scene is None or scene["shots"]:
@@ -394,6 +394,9 @@ def export_dir(directory, label):
 
 
 def validate_story_shot(shot):
+    if "visual_audit" in shot:
+        from shortdrama.media import visual_audit
+        visual_audit.settings(shot)
     missing = [name for name in STORY_FIELDS if not isinstance(shot.get(name), str) or not shot[name].strip()]
     if not isinstance(shot["video_request"].get("prompt"), str) or not shot["video_request"]["prompt"].strip():
         missing.append("video_request.prompt")
@@ -501,6 +504,10 @@ def import_media(directory, episode, state, shot, source, kind, origin, shots_pa
         record["input"] = content_snapshot(directory, shot)
         record["playback_review"] = "pending"
         record["external_cost"] = "unknown"
+        from shortdrama.media import visual_audit
+        record["visual_audit"] = visual_audit.inspect_candidate(
+            directory, record["file"], record["sha256"], shot, state=state, episode=episode.get("episode_id")
+        )
     elif kind == "image":
         # Replace the first-frame slot while retaining all other references.
         shot["references"] = [{"file": str(Path(record["file"]).relative_to(directory)),
@@ -1024,6 +1031,14 @@ def main(argv=None):
     parser.add_argument("--episode", help="Use shots/EPISODE.json instead of shots.json")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("storyboard", help="Validate authored shots and export Markdown/CSV/prompts/SRT")
+    child = sub.add_parser("visual-audit", help="Check one local take for camera and motion anomalies")
+    child.add_argument("--file", type=Path, required=True, help="Video relative to the project or absolute")
+    child.add_argument("--shot", help="Use the camera and region settings for shot@revision")
+    child.add_argument("--mode", help="Override camera mode for this inspection")
+    child.add_argument("--start-frame", type=int, default=0)
+    child.add_argument("--end-frame", type=int, help="Also compare this proposed cut (exclusive end)")
+    child.add_argument("--scene-id", help="Use a specific approved environment from the shot")
+    child.add_argument("--scene-file", type=Path, help="Compare standalone footage against a local empty plate")
     child = sub.add_parser("timing", help="Allocate the episode target to authored scenes and shot beats")
     child.add_argument("--script", required=True, type=Path, help="Script Markdown, relative to the project or absolute")
     child.add_argument("--target-seconds", type=int, help="Preview a different target duration")
@@ -1071,6 +1086,52 @@ def main(argv=None):
                                     args.keep_audio_from, args.keep_video_from)
         elif args.command == "audit":
             result = audit(args.files, args.kind, args.high_budget)
+        elif args.command == "visual-audit":
+            from shortdrama.media import visual_audit
+            if not args.project_dir:
+                raise Error("--project-dir is required for this command")
+            directory = args.project_dir.resolve()
+            path = (directory / args.file).resolve()
+            if not path.is_file():
+                raise Error("Missing video: " + str(path))
+            with core.project_lock(directory):
+                project = core.read_json(directory / "project.json")
+                state = core.load_state(directory, project)
+                shot = {}
+                if args.shot:
+                    _, sheet = core.load_inputs(directory, args.episode)
+                    shot = next((s for s in sheet["shots"] if core.shot_key(s) == args.shot), None)
+                    if shot is None:
+                        take = state["operations"].get(args.shot, {})
+                        if take.get("episode_id") == sheet.get("episode_id"):
+                            shot = take.get("input")
+                    if not shot:
+                        raise Error("Unknown shot revision: " + args.shot)
+                if args.mode:
+                    shot["visual_audit"] = dict(shot.get("visual_audit", {}), mode=args.mode)
+                if args.scene_id:
+                    if not args.shot:
+                        raise Error("--scene-id requires --shot")
+                    shot.setdefault("visual_audit", {})["scene_id"] = args.scene_id
+                if args.scene_file:
+                    if args.shot:
+                        raise Error("Use --scene-id for an authored shot")
+                    plate = (directory / args.scene_file).resolve()
+                    shot.setdefault("visual_audit", {})["scene"] = {
+                        "id": plate.name, "file": str(plate), "sha256": core.sha256(plate)}
+                episode = sheet.get("episode_id") if args.shot else None
+                result = visual_audit.inspect_candidate(
+                    directory, path, core.sha256(path), shot, state=state, episode=episode,
+                )
+                if result["status"] != "error" and (args.start_frame or args.end_frame is not None):
+                    from shortdrama.media import scene_audit
+                    plates = scene_audit.references(directory, state, episode, shot)
+                    end = args.end_frame if args.end_frame is not None else result["frames"]
+                    if end > result["frames"]:
+                        raise Error("Cut exceeds decoded video")
+                    result["cut"] = scene_audit.inspect_range(
+                        directory, path, result["video_sha256"], plates, args.start_frame, end
+                    )
         elif args.command == "timing":
             if not args.project_dir:
                 raise Error("--project-dir is required for this command")
@@ -1111,6 +1172,8 @@ def main(argv=None):
                         result = narration(directory, episode, state, shot, args.voice, shots_path)
         print(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False))
         if args.command == "audit" and not result["passed_media_limits"]:
+            return 2
+        if args.command == "visual-audit" and result["status"] == "error":
             return 2
         if args.command == "inspect" and not result["passed_checks"]:
             return 2

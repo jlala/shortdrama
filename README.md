@@ -22,6 +22,10 @@ PYTHONPATH=src python3 -m shortdrama pipeline --project-dir 项目目录 produce
 
 自动推进返回缺项、待授权、待锁版或返修需核对时，`overview.production_stops` 按集和局修工单列出原因。多次查看同一停点沿用同一编号。实际人工用时可选填，例如 `work-log --stop 1 --minutes 8 --note "回听原声并补入核准混音"`；未登记的工时保留为空。
 
+### 单镜自动视觉检查
+
+每次通过制作工具下载视频、导入实片或交付单镜局修，程序在本地检查运镜、抖动、突变和场景边缘，报告随审片工单交接。有定稿空景时自动拼出对照板。选用时另查实际剪点，下一镜预演再对照自己的定稿空景。配置、重检命令和证据要求见[自动视觉检查与空景接续](docs/workflow/workflow-execution-spec.md#自动视觉检查与空景接续)。
+
 ### 六个角色如何接一集
 
 **一个总导演 Agent 持有项目上下文，按工作范围加载角色 Skill。** 开新集时，工单走编剧、导演、美术、摄影分镜、剪辑、审片的完整流程，拍摄期间也会调用审片员放行单镜。已有成片只修一句对白时，总导演另开局部工单，只加载剪辑和审片。每张角色工单都列出本次范围 `route` 及参与角色 `selected_skills`。
@@ -29,11 +33,13 @@ PYTHONPATH=src python3 -m shortdrama pipeline --project-dir 项目目录 produce
 | 角色 Skill | 接收 | 交付和验收 |
 |---|---|---|
 | [编剧](.agents/skills/screenwriter/SKILL.md) | 简报、原作或设定、时长、指定的前集定稿 | 带场次和分镜节拍的剧本。检查人物动机、因果、对白归属和排演总帧数 |
-| [导演](.agents/skills/director/SKILL.md) | 分集剧本、时间预算、前情 | 逐场导演台本。每场说明观看目的、走位、声音和承接，覆盖剧本中的所有场次 |
-| [美术指导](.agents/skills/art-director/SKILL.md) | 剧本、导演台本、已有定稿资产 | 角色、空景、道具和画风的版本清单及实际参考图。程序解码图片，角色核对造型、机位与空间 |
-| [摄影分镜](.agents/skills/cinematographer/SKILL.md) | 剧本、导演台本、已验美术版本 | 可执行镜头表。逐镜检查景别、动作、提示词、计划时长、资产键、验收点及生成依赖 |
+| [导演](.agents/skills/director/SKILL.md) | 分集剧本、时间预算、前情 | 导演台本和[视听脚本](docs/workflow/workflow-execution-spec.md#视听脚本)。逐段并排核对画面、对白、声音、时码和场间承接 |
+| [美术指导](.agents/skills/art-director/SKILL.md) | 剧本、视听脚本、已有定稿资产 | 角色、空景、道具和画风的版本清单及实际参考图。程序解码图片，角色核对造型、机位与空间 |
+| [摄影分镜](.agents/skills/cinematographer/SKILL.md) | 剧本、视听脚本、已验美术版本 | 可执行镜头表。逐镜检查景别、动作、提示词、计划时长、资产键、验收点及生成依赖 |
 | [剪辑师](.agents/skills/film-editor/SKILL.md) | 已审镜头和源帧段、合成审片包 | 候选 MP4、SRT、时间线和剪辑说明。核对来源、源帧范围、声音及实际导出 |
 | [审片员](.agents/skills/quality-reviewer/SKILL.md) | 单镜实片及相邻剪点，或剪辑师的整集候选 | 单镜按帧段通过或退回；整集按剧情、画面、声音、连续性和交付五项记录证据。需返修时写明位置、问题、修法及负责角色 |
+
+导演提交一份含 `av_beats` 的台本 JSON，程序按剧本原句生成可读的 Markdown 视听脚本。导演回执的 `details.av_script.file` 和下游工单的 `av_script.file` 指向同一份文件。既有剧集可用 [av-script 命令](docs/workflow/workflow-execution-spec.md#视听脚本)单独补稿。
 
 在新的作品目录初始化 `project.json`（可参考 `examples/project-input.json`）并准备好简报 `brief.md` 后，即可查看第一张工单：
 

@@ -103,7 +103,9 @@ class CanvasFixture(unittest.TestCase):
         (self.root/"brief.md").write_text("在窗前认出杯子")
         (self.root/"script.md").write_text("## [1] 窗前\n看见杯沿。\n分镜节拍：1 窗前的杯子\n")
         media.write_json(self.root/"direction.json",{"scenes":[{"scene":1,"purpose":"认出杯子","blocking":"杯在窗下",
-                                                               "sound":"静默","handoff":"杯停稳"}]})
+                                                               "sound":"静默","handoff":"杯停稳",
+                                                               "av_beats":[{"weight":1,"picture":"手松开杯耳",
+                                                                            "sound":"静默","dialogue":[]}]}]})
         try:
             ffmpeg = media.tool("ffmpeg")
             media.tool("ffprobe")
@@ -149,7 +151,10 @@ class CanvasFixture(unittest.TestCase):
                 continue
             job = self.cli("role-task", "--shot", item["shot"])
             self.assertEqual(job["stage"], "previs_review")
-            media.write_json(self.root/"previs-vote.json", {"shot":item["shot"], "decision":"approve"})
+            vote = {"shot": item["shot"], "decision": "approve"}
+            if job.get("scene_check"):
+                vote["scene_note"] = "已对照本镜测试空景和端帧"
+            media.write_json(self.root/"previs-vote.json", vote)
             result = self.submit("director", "previs-vote.json", job["task_id"], fail=fail)
         return result
 

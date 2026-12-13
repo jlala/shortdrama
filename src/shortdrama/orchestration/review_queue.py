@@ -54,6 +54,8 @@ def candidates(directory, project, state, episode, plan):
                     ref = {"file": edit["video"], "sha256": edit["video_sha256"]}
                     media.verified(ref)
                     entry.update(ref)
+                    if edit.get("visual_audit"):
+                        entry["visual_audit"] = edit["visual_audit"]
             except (core.WorkflowError, OSError) as exc:
                 entry.update(stage="needs_check", error=str(exc))
             alternatives.append(entry)
@@ -75,6 +77,8 @@ def candidates(directory, project, state, episode, plan):
                 "video_frames": base.get("video_frames"),
                 "duration_seconds": base.get("duration"),
                 "acceptance": shot.get("acceptance"),
+                "camera": shot.get("camera"),
+                "visual_audit": base.get("visual_audit"),
                 "inputs": item["inputs"],
                 "references": shot["references"],
                 "asset_ids": shot.get("asset_ids", []),

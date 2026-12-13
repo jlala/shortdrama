@@ -27,7 +27,9 @@ class RoleFlowTests(unittest.TestCase):
         (self.root / "brief.md").write_text("晨光中的杯沿，收在手停稳之后。", encoding="utf-8")
         self.script = "## [1] 窗边\n\n晨光点亮杯沿，手松开。\n\n分镜节拍：1 窗前静物\n"
         self.direction = {"scenes": [{"scene": 1, "purpose": "看清杯沿", "blocking": "杯在窗下", "sound": "静默",
-                                      "handoff": "杯子停稳"}]}
+                                      "handoff": "杯子停稳",
+                                      "av_beats": [{"weight": 1, "picture": "手离开杯沿", "sound": "静默",
+                                                    "dialogue": []}]}]}
         self.start = self.cli("role-start", "--brief", "brief.md")
 
     def cli(self, *args, fail=None):
@@ -99,6 +101,70 @@ class RoleFlowTests(unittest.TestCase):
         self.submit("screenwriter", self.script, packet=packet, note="stale", fail="stale")
         self.assertFalse((self.root / "shots/E01.json").exists())
 
+    def test_av_script_dialogue_order_timing_and_handoff(self):
+        script = ("## [1] 窗边\n分镜节拍：1 回望\n甲：是谁？是你吗？\n乙：是我。\n"
+                  "## [1] 门口\n分镜节拍：1 开门\n**甲**　请进。\n")
+        self.submit("screenwriter", script)
+        task = self.cli("role-task")
+        self.assertEqual(task["av_cues"]["3"], {"scene": 1, "speaker": "甲", "text": "是谁？是你吗？"})
+        direction = copy.deepcopy(self.direction)
+        scene = direction["scenes"][0]
+        scene["av_beats"] = [
+            {"weight": 1, "picture": "抬头 | 回望", "sound": "风停", "dialogue": [3]},
+            {"weight": 2, "picture": "窗外人影停住", "sound": "隔门回答", "dialogue": [4]},
+        ]
+        direction["scenes"].append(dict(scene, scene=2, av_beats=[
+            {"weight": 1, "picture": "让开门口", "sound": "门轴响", "dialogue": [7]}]))
+        for ids in ([], [3, 3], [7], [4], [True], "3"):
+            bad = copy.deepcopy(direction)
+            bad["scenes"][0]["av_beats"][0]["dialogue"] = ids
+            self.submit("director", bad, fail="dialogue")
+        self.assertFalse((self.root / "role-work/E01/av-script").exists())
+        rec = self.submit("director", direction)
+        ref = rec["details"]["av_script"]
+        self.assertEqual(rec["details"]["beat_count"], 3)
+        self.assertEqual(rec["references"], [ref])
+        self.assertEqual(self.cli("role-task", "--brief-output")["av_script"], ref)
+        md = Path(ref["file"])
+        self.assertEqual(core.sha256(md), ref["sha256"])
+        text = md.read_text()
+        self.assertIn("00:00:08–00:01:00", text)
+        self.assertIn("00:01:00–00:02:00", text)
+        self.assertIn("抬头 &#124; 回望", text)
+        self.assertEqual(text.count("是谁？是你吗？"), 1)
+        self.assertLess(text.index("是我。"), text.index("请进。"))
+        self.assertEqual(self.submit("director", direction, packet=task)["id"], rec["id"])
+        md.write_text("changed")
+        self.assertEqual(self.cli("role-task")["role"], "director")
+        self.assertEqual(self.submit("director", direction)["details"]["av_script"], ref)
+        self.assertEqual(md.read_text(), text)
+
+    def test_av_export_is_local_and_legacy_receipt_remains_valid(self):
+        self.submit("screenwriter", self.script)
+        for change, error in (({"weight": 0}, "weight"), ({"sound": " "}, "sound"),
+                              ({"picture": ""}, "picture")):
+            bad = copy.deepcopy(self.direction)
+            bad["scenes"][0]["av_beats"][0].update(change)
+            self.submit("director", bad, fail=error)
+        bad = copy.deepcopy(self.direction)
+        del bad["scenes"][0]["av_beats"]
+        self.submit("director", bad, fail="av_beats")
+        self.submit("director", self.direction)
+        state = core.load_state(self.root, self.project)
+        director = state["role_workflows"]["E01"]["accepted"]["director"]
+        director.update(details={"scene_count": 1}, references=[])
+        core.write_state(self.root, state)
+        packet = self.cli("role-task")
+        self.assertEqual(packet["role"], "art-director")
+        self.assertNotIn("av_script", packet)
+        before = (self.root / "state.json").read_bytes()
+        (self.root / "preview.md").write_text(self.script)
+        media.write_json(self.root / "av.json", dict(self.direction, duration_seconds=1))
+        result = self.cli("av-script", "--script", "preview.md", "--direction", "av.json")
+        self.assertEqual(result["frames"], 24)
+        self.assertIn("静默", Path(result["av_script"]["file"]).read_text())
+        self.assertEqual((self.root / "state.json").read_bytes(), before)
+
     def test_changed_art_and_live_shot_sheet_require_new_handoffs(self):
         self.preproduce()
         (self.root/"window.png").write_bytes(b"changed art")
@@ -111,10 +177,13 @@ class RoleFlowTests(unittest.TestCase):
         result = self.cli("advance", "--size", "64x96")
         packet = result["role_task"]
         self.assertEqual(packet["role"], "film-editor")
+        av = packet["av_script"]
+        self.assertEqual(core.sha256(Path(av["file"])), av["sha256"])
         d = Path(packet["review_package"]["directory"])
         edit = {"base_manifest_sha256": packet["review_package"]["manifest_sha256"], "video": str(d/"video.mp4"),
                 "timeline": str(d/"render.json"), "subtitles": str(d/"subtitles.srt"), "edit_notes": "静音静物镜，保留杯沿停顿"}
         self.submit("film-editor", edit)
+        self.assertEqual(self.cli("role-task")["av_script"], av)
         self.cli("pin-final", "--file", str(d/"video.mp4"), "--version", "v01", "--note", "before QC", fail="quality-reviewer")
         video_hash = core.sha256(d/"video.mp4")
         checks = {k: {"status":"pass", "evidence":"本地测试审片记录，0–2 秒检查 " + k} for k in
@@ -207,7 +276,7 @@ class RoleFlowTests(unittest.TestCase):
                                file, "video", "review fixture")
         key = core.shot_key(primary)
         self.cli("review", "--shot", key, "--decision", "approve", "--start-frame", "4",
-                 "--end-frame", "40", "--note", "主条可用段")
+                 "--end-frame", "40", "--note", "主条可用段", "--scene-note", "核对窗边测试背景")
         before = self.cli("advance","--size","64x96")["role_task"]
         audio = self.cli("review-track", "--shot", core.shot_key(alternate), "--track", "audio",
                          "--start-frame", "12", "--end-frame", "36", "--note", "只选本段原声")["source"]
@@ -269,12 +338,14 @@ class RoleFlowTests(unittest.TestCase):
 
     def test_cut_dialogue_comparison_blocks_unresolved_qc_and_pins_corrected_srt(self):
         self.script = "## [1] 门口\n出场：林青、小二\n小二：林青进门！\n分镜节拍：1 问话\n"
+        self.direction["scenes"][0]["av_beats"] = [
+            {"weight": 1, "picture": "小二转向门外", "sound": "门响", "dialogue": [3]}]
         sheet = self.preproduce(still=False)
         video=self.root/"test.mp4"
         media.execute([media.tool("ffmpeg"),"-v","error","-f","lavfi","-i","color=red:s=64x96:r=24:d=2",
                        "-f","lavfi","-i","sine=frequency=750:duration=2","-c:v","libx264","-c:a","aac",str(video)])
         media.import_media(self.root,sheet,core.load_state(self.root,self.project),sheet["shots"][0],video,"video","test")
-        self.cli("review","--shot","E01-S01@v01","--decision","approve","--end-frame","48","--note","已审")
+        self.cli("review","--shot","E01-S01@v01","--decision","approve","--end-frame","48","--note","已审","--scene-note","核对窗边测试背景")
         packet=self.cli("advance","--size","64x96")["role_task"]
         base=Path(packet["review_package"]["directory"])
         edit={"base_manifest_sha256":packet["review_package"]["manifest_sha256"],"video":str(base/"video.mp4"),
@@ -505,7 +576,7 @@ class RoleFlowTests(unittest.TestCase):
         self.assertEqual(waiting["next_action"], "role_blocked")
         self.assertEqual(waiting["role_task"]["blocked"]["candidates"], ["E01-S01@v01"])
         reply = {"status":"ready","note":"已核对候选版本及帧区间","content":json.dumps(
-            {"shot":"E01-S01@v01","decision":"approve","start_frame":0,"end_frame":48})}
+            {"shot":"E01-S01@v01","decision":"approve","start_frame":0,"end_frame":48,"scene_note":"窗边位置一致"})}
         with patch("shortdrama.orchestration.role_flow.run_codex", return_value=reply):
             self.cli("role-run")
         self.assertNotIn("blocked", core.load_state(self.root, self.project)["role_workflows"]["E01"])

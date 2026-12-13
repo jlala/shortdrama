@@ -7,6 +7,7 @@ from pathlib import Path
 from shortdrama.core import production as media
 from shortdrama.core import workflow as core
 from shortdrama.orchestration import role_flow as roles
+from shortdrama.media import scene_audit
 from shortdrama.platform import canvas_assets, canvas_video
 
 Error = core.WorkflowError
@@ -268,6 +269,14 @@ def labeled_tile(key, still, path):
                    "-frames:v", "1", "-update", "1", str(path)])
 
 
+def scene_material(view):
+    plates = [dict(files[0], id=aid) for aid, files in view.get("assets", {}).items()
+              if files and files[0].get("type") == "scene"]
+    images = {frame["usage"]: frame["image"] for frame in view.get("endpoints", []) if frame.get("image")}
+    images.update({f"pose_{i}": ref for i, ref in enumerate(view.get("poses", []), 1) if ref})
+    return plates, images
+
+
 def stage(entry, view):
     material = entry.get("material", {})
     if material.get("basis") != roles.digest(view) or not intact(material.get("board")):
@@ -280,6 +289,9 @@ def stage(entry, view):
             return "previs_rework" if decision.get("revise_shot") else "previs_materials"
         if (not material["issues"] and intact(decision["board"])
                 and decision["material"]["cell"] == material["cell"]):
+            plates, images = scene_material(view)
+            if plates and images and not decision.get("scene_note"):
+                return "previs_review"
             return "approved"
     return "previs_materials" if material["issues"] else "previs_review"
 
@@ -335,6 +347,12 @@ def packet(directory, episode, state, item):
         if comparison:
             job["motion_board"] = comparison
             job["task_id"] = roles.digest([token, comparison])
+        plates, images = scene_material(material["view"])
+        if plates and images:
+            check = scene_audit.compare_images(directory, plates, images)
+            job["scene_check"] = check
+            job["output"] += " 放行须填 scene_note，按本镜定稿空景逐图说明空间依据，错景或待核时退回。"
+            job["task_id"] = roles.digest([job["task_id"], check])
     job = roles.image_jobs.enrich(state["role_workflows"][ep],job)
     if entry.get("blocked", {}).get("task_id") == job["task_id"]:
         job["blocked"] = entry["blocked"]
@@ -363,6 +381,9 @@ def submit(directory, state, job, data, note):
             if data["decision"] != "revise":
                 raise Error("Request motion evidence with a revision decision")
             record["motion_check"] = roles.required_text(data["motion_check"], "motion_check")
+        if job.get("scene_check") and data["decision"] == "approve":
+            record["scene_note"] = roles.required_text(data.get("scene_note"), "scene_note")
+            record["scene_check"] = job["scene_check"]
         record.update(decision=data["decision"], revise_shot=revise_shot, material=mat)
         if revise_shot and job.get("image_candidates"):
             record["image_candidates"] = job["image_candidates"]

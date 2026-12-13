@@ -126,6 +126,10 @@ class ShotEditTests(unittest.TestCase):
         row = self.cli("review-queue", "--shot", key, "--preview", "window")
         self.assertEqual(row["candidates"][0]["downstream_shots"], ["B@v01", "C@v01"])
         self.assertEqual(row["candidates"][0]["repairs"][0]["stage"], "quality-reviewer")
+        audit = row["candidates"][0]["repairs"][0]["visual_audit"]
+        self.assertEqual(audit["video_sha256"], core.sha256(self.candidate))
+        self.assertIn("jump", [issue["code"] for issue in audit["findings"]])
+        self.assertEqual(row["candidates"][0]["visual_audit"]["video_sha256"], core.sha256(self.base))
         self.assertTrue(Path(row["preview"]["file"]).is_file())
         self.assertEqual([r["section"] for r in row["preview"]["sections"]], ["original", "repair"])
         review = [

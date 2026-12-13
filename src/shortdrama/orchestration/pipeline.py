@@ -14,7 +14,7 @@ from pathlib import Path
 from shortdrama.core import production as media
 from shortdrama.core import workflow as core
 from shortdrama.media import dialogue_audit as dialogue
-from shortdrama.media import finecut, shot_edits
+from shortdrama.media import finecut, scene_audit, shot_edits
 from shortdrama.media import shot_previs as previs
 from shortdrama.orchestration import episode_handoff as handoffs
 from shortdrama.orchestration import intake, review_queue
@@ -194,6 +194,16 @@ def build_plan(directory, project, episode, state):
             valid = (review["inputs"] == identity and chosen.get("revision") == shot["revision"]
                      and chosen.get("sha256") == review["sha256"] and file_hash(review["file"]) == review["sha256"]
                      and file_hash(review["tail"]) == review["tail_sha256"])
+            proof = review.get("scene_check")
+            if proof:
+                valid = valid and (
+                    proof.get("video_sha256") == review["sha256"]
+                    and proof.get("frame_range") == [review["start_frame"], review["end_frame"]]
+                    and proof.get("tail_sha256") == review["tail_sha256"]
+                    and all(file_hash(ref["file"]) == ref["sha256"] for ref in proof["plates"])
+                )
+                if not valid:
+                    needs.append("空景或实际剪点与验收证据不符，暂停后镜接续")
             status = "approved" if valid else "recheck"
             if not valid:
                 needs.append("选用、引用、媒体或实际剪点已变")
@@ -247,6 +257,8 @@ def build_plan(directory, project, episode, state):
                     status = "prepare_node"
         items[key] = {"shot": key, "status": status, "reasons": needs, "inputs": identity,
                       "source_reviews": sources, "phase": phase, "task": record.get("generation_id") or record.get("submit_id")}
+        if status == "await_review" and candidate.get("visual_audit"):
+            items[key]["visual_audit"] = candidate["visual_audit"]
         if checks.get(key):
             items[key]["continuity_checks"] = [r["confirmed"] for r in checks[key]]
         if key in previews and previews[key].get("decision"):
@@ -285,7 +297,8 @@ def frame_window(path, start, end):
     return float(first), float(last - first)
 
 
-def review_shot(directory, project, episode, state, shot, decision, note, start, end, usable_tracks=None, repair_choice=None, candidate_sha256=None):
+def review_shot(directory, project, episode, state, shot, decision, note, start, end,
+                usable_tracks=None, repair_choice=None, candidate_sha256=None, scene_note=None):
     if not note.strip() or type(start) is not int or type(end) is not int or not 0 <= start < end:
         raise Error("Review needs a note and a nonempty source-frame range [start, end)")
     key = core.shot_key(shot)
@@ -346,7 +359,18 @@ def review_shot(directory, project, episode, state, shot, decision, note, start,
     if decision == "revise":
         review["rework_owner"] = "cinematographer"
     if decision == "approve":
+        plates = scene_audit.references(directory, state, episode.get("episode_id"), shot)
+        if plates:
+            evidence = scene_audit.inspect_range(directory, path, info["sha256"], plates, start, end)
+            if not isinstance(scene_note, str) or not scene_note.strip():
+                raise Error("Check the approved scene and retained tail f{} before approval; "
+                            "provide --scene-note or revise: {}".format(end-1, evidence["board"]["file"]))
+            review["scene_check"] = dict(evidence, note=scene_note.strip())
         review.update(extract_frame(directory / "media" / key / "review", path, info["sha256"], end - 1))
+        if plates:
+            if evidence["image_hashes"][f"f{end-1}"] != review["tail_sha256"]:
+                raise Error("Extracted tail differs from scene evidence")
+            review["scene_check"]["tail_sha256"] = review["tail_sha256"]
         state["selected"][shot["shot_id"]] = {"revision": shot["revision"], "file": str(path),
             "resource_id": record.get("resource_id"), "sha256": info["sha256"], "note": note, "selected_at": core.timestamp()}
     if repair_choice:
@@ -442,6 +466,12 @@ def recover(directory, project, state, keys=None):
     for key, record in state["operations"].items():
         if keys is not None and key not in keys:
             continue
+        if (record.get("phase") == "downloaded" and record.get("visual_audit", {}).get("status") == "pending"
+                and Path(record["file"]).is_file() and core.sha256(Path(record["file"])) == record["sha256"]):
+            core.audit_download(directory, state, record)
+            if not record.get("settlement_pending"):
+                items.append({"shot": key, "phase": record["phase"], "visual_audit": record["visual_audit"]})
+                continue
         if not record.get("settlement_pending") and record.get("phase") not in ACTIVE and not (record.get("phase") == "downloaded" and
                 (not Path(record["file"]).is_file() or core.sha256(Path(record["file"])) != record.get("sha256"))):
             continue
@@ -454,6 +484,8 @@ def recover(directory, project, state, keys=None):
                 origin = dict(project, generator=record.get("generator", "dreamina"))
                 result = core.execute_step("resume", directory, origin, state, {"shot_id": shot_id, "revision": revision})
             items.append({"shot": key, "phase": result["phase"]})
+            if result.get("visual_audit"):
+                items[-1]["visual_audit"] = result["visual_audit"]
         except (OSError, Error) as exc:
             errors.append({"shot": key, "error": str(exc)})
     return {"items": items, "errors": errors}
@@ -1011,7 +1043,7 @@ def execute_role(directory, ep, repair=None, *, retry_blocked=True, provider=Non
             shot = next(s for s in episode["shots"] if core.shot_key(s) == data["shot"])
             rec = review_shot(directory, project, episode, state, shot, data["decision"], note,
                               data.get("start_frame"), data.get("end_frame"), data.get("usable_tracks"),
-                              data.get("repair"), data.get("candidate_sha256"))
+                              data.get("repair"), data.get("candidate_sha256"), data.get("scene_note"))
         else:
             content = roles.required_text(reply.get("content"), "worker content")
             path = roles.stage_result(directory, ep, packet["role"], content.encode("utf-8"))
@@ -1033,12 +1065,14 @@ def brief_output(directory, ep, result):
             "awaiting_authorization", "capacity_blockers")
     brief = {k: result[k] for k in keys if k in result}
     packet = result.get("role_task", result)
-    for k in ("provider", "stage", "role", "task_id", "shot", "job_id", "blocked"):
+    for k in ("provider", "stage", "role", "task_id", "shot", "job_id", "blocked", "av_script", "scene_check"):
         if k in packet:
             brief[k] = packet[k]
     if packet.get("stage") == "shot_review" and packet.get("candidates"):
         first = packet["candidates"][0]
         brief["first_review"] = {k:first[k] for k in ("shot","file","downstream_shots","repairs")}
+        if first.get("visual_audit"):
+            brief["first_review"]["visual_audit"] = first["visual_audit"]
     if "order" in result:
         brief["order"] = {k: v for k, v in result["order"].items() if k in keys}
     plan = result.get("plan", result)
@@ -1047,6 +1081,9 @@ def brief_output(directory, ep, result):
         for item in plan["items"]:
             by_status.setdefault(item["status"], []).append(item["shot"])
         brief["shots"] = by_status
+        audits = {item["shot"]: item["visual_audit"] for item in plan["items"] if item.get("visual_audit")}
+        if audits:
+            brief["visual_audits"] = audits
         for field in ("final", "superseded_nodes", "canvas_readback"):
             if field in plan:
                 brief[field] = plan[field]
@@ -1300,6 +1337,9 @@ def main(argv=None):
     sub = parser.add_subparsers(dest="command", required=True)
     catalog = sub.add_parser("roles", help="List the six repository skills and their outputs")
     catalog.add_argument("--role", choices=roles.ROLES, help="Read one complete skill")
+    av = sub.add_parser("av-script", help="Validate and export a director AV script without changing production")
+    av.add_argument("--script", required=True, help="Episode Markdown")
+    av.add_argument("--direction", required=True, help="Director JSON containing av_beats")
     produce = sub.add_parser("produce", help="Open and run a production order from one natural-language request")
     produce.add_argument("request")
     produce.add_argument("--open-only",action="store_true",help="Create or locate the order without running roles")
@@ -1394,6 +1434,7 @@ def main(argv=None):
     track.add_argument("--note", required=True)
     r = sub.add_parser("review")
     r.add_argument("--shot", required=True, help="shot@revision")
+    r.add_argument("--scene-note", help="Evidence comparing the retained cut to its approved environment")
     r.add_argument("--use-repair", help="Adopt an exact QC-approved local shot repair")
     r.add_argument("--candidate-sha256", help="Identify the original or repaired file reviewed")
     r.add_argument("--decision", choices=("approve", "revise"), required=True)
@@ -1540,7 +1581,12 @@ def main(argv=None):
             with core.project_lock(directory):
                 project = core.read_json(directory / "project.json")
                 state = core.load_state(directory, project)
-                if args.command == "role-start":
+                if args.command == "av-script":
+                    result = roles.export_av_script(
+                        directory, project, args.episode, roles.project_file(directory, args.script),
+                        core.read_json(roles.project_file(directory, args.direction)),
+                    )
+                elif args.command == "role-start":
                     if args.repair:
                         if args.from_episode or args.standalone:
                             raise Error("Use the same episode's --base-file for a dialogue repair")
@@ -1636,7 +1682,7 @@ def main(argv=None):
                         else:
                             result = review_shot(directory, project, episode, state, shot, args.decision,
                                                  args.note, args.start_frame, args.end_frame, repair_choice=args.use_repair,
-                                                 candidate_sha256=args.candidate_sha256)
+                                                 candidate_sha256=args.candidate_sha256, scene_note=args.scene_note)
                     else:
                         edit = core.read_json(directory / args.timeline) if args.timeline else None
                         size = args.size

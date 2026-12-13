@@ -128,6 +128,11 @@ class ReturnedTakeTests(CanvasFixture):
                 self.assertTrue(Path(candidate["file"]).is_file())
                 self.assertEqual(candidate["sha256"],core.sha256(self.clip))
                 self.assertEqual(candidate["video_frames"],24)
+                audit = candidate["visual_audit"]
+                self.assertEqual(audit["video_sha256"], candidate["sha256"])
+                self.assertEqual(audit["status"], "review")
+                self.assertIn("jump", [issue["code"] for issue in audit["findings"]])
+                self.assertEqual(core.sha256(Path(audit["report"]["file"])), audit["report"]["sha256"])
                 self.assertTrue(candidate["generation_id"].startswith("run-"))
                 data = ({"shot":key,"decision":"revise","start_frame":4,"end_frame":10} if key == "A@v01"
                         else {"shot":key,"decision":"approve","start_frame":2,"end_frame":9})

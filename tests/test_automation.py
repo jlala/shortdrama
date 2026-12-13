@@ -163,6 +163,7 @@ class ProductionRequestTests(unittest.TestCase):
                                 "blocking": "窗边",
                                 "sound": "静默",
                                 "handoff": "杯沿",
+                                "av_beats": [{"weight": 1, "picture": "杯沿亮起", "sound": "静默", "dialogue": []}],
                             }
                         ]
                     }
@@ -319,6 +320,7 @@ class ProductionRequestTests(unittest.TestCase):
                             "blocking": "桌面",
                             "sound": "静默",
                             "handoff": "杯沿",
+                            "av_beats": [{"weight": 1, "picture": "杯沿亮起", "sound": "静默", "dialogue": []}],
                         }
                     ]
                 }

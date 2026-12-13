@@ -11,13 +11,13 @@ import uuid
 from shortdrama.core import production as media
 from shortdrama.core import workflow as core
 from shortdrama.media import dialogue_audit as dialogue
-from shortdrama.media import dialogue_edit, finecut, shot_edits
-from shortdrama.orchestration import episode_handoff as handoffs
+from shortdrama.media import dialogue_edit, finecut, shot_edits, visual_audit
+from shortdrama.orchestration import av_script, episode_handoff as handoffs
 from shortdrama.paths import SKILLS_DIR
 from shortdrama.platform import canvas_assets, canvas_video, image_jobs
 
 ROLES = ("screenwriter", "director", "art-director", "cinematographer", "film-editor", "quality-reviewer")
-OUTPUTS = ("分集剧本 Markdown", "分场导演台本 JSON", "定稿资产清单 JSON", "生产镜头表 JSON", "剪辑交接 JSON", "整集审片报告 JSON")
+OUTPUTS = ("分集剧本 Markdown", "导演台本 JSON（含逐段视听脚本，自动导出 Markdown）", "定稿资产清单 JSON", "生产镜头表 JSON", "剪辑交接 JSON", "整集审片报告 JSON")
 SKILLS = SKILLS_DIR
 Error = core.WorkflowError
 DIALOGUE_ROLES = ("film-editor", "quality-reviewer")
@@ -283,6 +283,12 @@ def task(directory, project, state, ep, repair=None, *, shot_rework=None):
     packet = dict(skill(role), stage="role", task_id=token, inputs=facts, upstream=refs,
                   project_dir=str(directory), repository_root=str(media.ROOT), rework=flow.get("rework", {}).get(role))
     packet.update(coordinator="总导演", route=flow["change"].get("kind", "dialogue_fix") if repair else "new_episode", selected_skills=list(route(flow)))
+    if role == "director":
+        packet["av_cues"] = av_script.cues(Path(refs["screenwriter"]["file"]).read_text(encoding="utf-8-sig"))
+    if "director" in refs:
+        review = flow["accepted"]["director"]["details"].get("av_script")
+        if review:
+            packet["av_script"] = review
     if not repair and flow.get("previous") and role in ("screenwriter","director","art-director","cinematographer"):
         parent = flow["previous"]
         latest = state["current_final"][parent]
@@ -356,6 +362,16 @@ def objects(data, field, empty=False):
     return value
 
 
+def save_av_script(directory, ep, text):
+    core.identifier(ep, "episode")
+    return file_ref(stage_result(directory, ep, "av-script", text.encode("utf-8")))
+
+
+def export_av_script(directory, project, ep, script, direction):
+    text, details = av_script.render(project, ep, script.read_text(encoding="utf-8-sig"), direction)
+    return dict(details, av_script=save_av_script(directory, ep, text))
+
+
 def validate(directory, project, state, ep, role, path, graph_check, repair=None):
     flow = order(state, ep, repair)
     accepted = flow["accepted"]
@@ -367,15 +383,9 @@ def validate(directory, project, state, ep, role, path, graph_check, repair=None
         return {"scene_count": len(timing["scenes"]), "frames": timing["total_frames"]}, refs
     data = core.read_json(path)
     if role == "director":
-        scenes = objects(data, "scenes")
-        if [s.get("scene") for s in scenes] != list(range(1, accepted["screenwriter"]["details"]["scene_count"] + 1)):
-            raise Error("Director scenes must cover the script in order from 1")
-        for scene in scenes:
-            if type(scene["scene"]) is not int:
-                raise Error("scene must be an integer")
-            for field in ("purpose", "blocking", "sound", "handoff"):
-                required_text(scene.get(field), field)
-        return {"scene_count": len(scenes)}, refs
+        script = Path(accepted["screenwriter"]["artifact"]["file"])
+        text, details = av_script.render(project, ep, script.read_text(encoding="utf-8-sig"), data)
+        return dict(details, av_markdown=text), refs
     if role == "art-director":
         assets = objects(data, "assets", empty=True)
         if not assets:
@@ -432,7 +442,7 @@ def validate(directory, project, state, ep, role, path, graph_check, repair=None
                 raise Error("Shooting dependency points outside edit_order")
         fps = media.planning_fps(project)
         frames = sum(round(media.frame_duration(s, fps) * fps) for s in shots)
-        if frames != accepted["screenwriter"]["details"]["frames"]:
+        if frames != accepted["director"]["details"].get("frames", accepted["screenwriter"]["details"]["frames"]):
             required_text(data.get("timing_note"), "timing_note explaining changed edit duration")
         return {"shots": len(shots), "frames": frames}, refs
     if role == "film-editor":
@@ -449,6 +459,11 @@ def validate(directory, project, state, ep, role, path, graph_check, repair=None
                 ref = file_ref(video)
                 if ref["sha256"] != details["video_sha256"]:
                     raise Error("Picture candidate changed during verification")
+                sheet = core.read_json(core.episode_path(directory, ep))
+                shot = next((x for x in sheet["shots"] if core.shot_key(x) == change["shot"]), {})
+                details["visual_audit"] = visual_audit.inspect_candidate(
+                    directory, video, ref["sha256"], shot, state=state, episode=ep
+                )
                 return details, [ref]
             if bool(data.get("replacement_audio")) == bool(data.get("video")):
                 raise Error("Supply either a mixed replacement_audio or an edited video candidate")
@@ -565,6 +580,16 @@ def submit(directory, project, state, ep, role, token, path, note, graph_check, 
                                         if (c["image"]["file"],c["image"]["sha256"]) in selected]
     if artifact != file_ref(path) or task(directory, project, state, ep, repair, shot_rework=shot_rework).get("task_id") != token:
         raise Error("Role inputs changed during validation")
+    if role == "director":
+        # Restoring a missing review copy can make the old receipt current again.
+        # Publish only after checking the task token against the original inputs.
+        review = save_av_script(directory, ep, details.pop("av_markdown"))
+        details["av_script"] = review
+        refs.append(review)
+        prior = flow["accepted"].get(role)
+        if (prior and prior["task_id"] == token and prior["artifact"] == artifact
+                and prior["note"] == note and prior["details"] == details and current(prior)):
+            return prior
     if role == "cinematographer":
         target = core.episode_path(directory, ep)
         data = core.read_json(path)
@@ -841,7 +866,7 @@ def run_codex(directory, packet):
 def stage_result(directory, ep, role, encoded):
     folder = directory / "role-work" / ep / role
     folder.mkdir(parents=True, exist_ok=True)
-    path = folder / (hashlib.sha256(encoded).hexdigest() + (".md" if role == "screenwriter" else ".json"))
+    path = folder / (hashlib.sha256(encoded).hexdigest() + (".md" if role in ("screenwriter", "av-script") else ".json"))
     if path.is_file() and core.sha256(path) == path.stem:
         return path
     with tempfile.NamedTemporaryFile(dir=folder, delete=False) as tmp:

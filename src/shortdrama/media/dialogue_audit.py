@@ -35,7 +35,7 @@ def ref(path):
     return {"file": str(path), "sha256": core.sha256(path)}
 
 
-def parse_script(text):
+def parse_script(text, *, split_sentences=True):
     lines, names = [], set()
     scene = None
     pending = None
@@ -69,7 +69,7 @@ def parse_script(text):
             continue
         if who not in ("旁白", "画外音", "众人", "台词"):
             names.add(who)
-        for sentence in SENTENCE.findall(words):
+        for sentence in (SENTENCE.findall(words) if split_sentences else [words]):
             if any(c.isalnum() for c in sentence):
                 lines.append({"speaker": who, "text": sentence.strip(), "script_line": number, "scene": scene})
     return lines, sorted(names)

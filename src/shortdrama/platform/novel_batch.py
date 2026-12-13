@@ -404,7 +404,7 @@ def resume(directory, state, key):
                     raise Error("Settlement response differs from the downloaded original task")
                 apply_settlement(rec, data.get("credits") or {})
                 core.write_state(directory, state)
-            return rec
+            return core.audit_download(directory, state, rec)
     keys = {node: rec["node_key"]} if rec.get("node_key") else None
     live = read_video_nodes(directory, rec["project_id"], rec["team_id"], [node], keys)[node]
     status = live.get("state") or {}
@@ -448,7 +448,7 @@ def resume(directory, state, key):
             rec.update(phase="downloaded", resource_id=assets[0], file=str(target),
                        sha256=info["sha256"], size=info["size"], video_frames=info["video_frames"], duration=info["duration"],
                        audio_codec=info["audio_codec"], playback_review="pending")
-            core.write_state(directory, state)
+            core.audit_download(directory, state, rec, fresh=True)
     return rec
 
 

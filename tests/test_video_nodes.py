@@ -147,7 +147,20 @@ class VideoNodeTests(CanvasFixture):
         media.import_media(self.root, self.sheet, state, self.shot, file, "video", "local fixture")
         self.assertEqual(self.cli("advance")["next_action"], "review_shots")
         self.assertNotIn(core.shot_key(second), self.ledger()["video_nodes"])
-        review=self.cli("review", "--shot", self.key, "--decision", "approve", "--start-frame", "0", "--end-frame", "12", "--note", "选第11帧")
+        args = ("review", "--shot", self.key, "--decision", "approve", "--start-frame", "0",
+                "--end-frame", "12", "--note", "选第11帧")
+        self.cli(*args, fail="--scene-note")
+        self.assertNotIn(self.key, self.ledger().get("reviews", {}))
+        self.assertNotIn(core.shot_key(second), self.ledger()["video_nodes"])
+        review = self.cli(*args, "--scene-note", "测试剪点与指定空景已对照")
+        proof = review["scene_check"]
+        self.assertEqual(proof["labels"][-1], "f11")
+        self.assertEqual(proof["plates"][0]["id"], "窗@v02")
+        self.assertEqual(proof["image_hashes"]["f11"], review["tail_sha256"])
+        task = self.cli("role-task", "--shot", core.shot_key(second))
+        self.assertEqual(task["scene_check"]["image_hashes"]["firstFrame"], review["tail_sha256"])
+        media.write_json(self.root/"vote.json", {"shot": core.shot_key(second), "decision":"approve"})
+        self.submit("director", "vote.json", task["task_id"], fail="scene_note")
         self.approve_previews()
         self.assertEqual(self.cli("advance")["next_action"], "authorize_ready")
         rec=self.ledger()["video_nodes"][core.shot_key(second)]
