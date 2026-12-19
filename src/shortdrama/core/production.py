@@ -548,7 +548,7 @@ def select(directory, state, shot, note):
     result = {"revision": shot["revision"], "file": record["file"], "sha256": info["sha256"],
               "resource_id": record.get("resource_id"), "source": record.get("source", "dreamina-canvas"),
               "note": note, "selected_at": core.timestamp()}
-    state["selected"][shot["shot_id"]] = result
+    result = core.register_selection(state, shot, result)
     core.write_state(directory, state)
     return result
 

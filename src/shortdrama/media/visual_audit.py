@@ -12,7 +12,7 @@ from shortdrama.core import production as media
 from shortdrama.core import workflow as core
 from shortdrama.media import scene_audit
 
-VERSION = 7
+VERSION = 8
 SIZE = 256
 MAX_FRAMES = 3600
 MODES = ("auto", "fixed", "push", "pull", "pan_left", "pan_right", "track", "handheld", "mixed")
@@ -251,6 +251,8 @@ def evaluate(config, motion, changes, borders=None):
     mode = config["mode"]
     count = len(changes)+1
     issues, missing = border_findings(borders or {}, mode), []
+    if mode == "auto":
+        missing.append("camera_intent")
     bg, subject = motion["background"], motion["subject"]
 
     def flag(code, message, start=0, end=count):

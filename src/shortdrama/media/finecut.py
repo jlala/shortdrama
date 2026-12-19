@@ -32,12 +32,40 @@ def track_record(episode, shot, info, track, start, end, note):
     return key, record
 
 
-def review_track(directory, state, episode, shot, track, start, end, note):
+def picture_digest(path):
+    """Hash native decoded frames including presentation timing, dimensions and pixel format."""
+    frames = media.execute([media.tool("ffmpeg"), "-nostdin", "-v", "error", "-xerror", "-i", str(path),
+                            "-map", "0:V:0", "-fps_mode", "passthrough", "-f", "framehash", "-"])
+    lines = [line for line in frames.splitlines() if not line.startswith("#software")]
+    if not any(line and not line.startswith("#") for line in lines):
+        raise Error("No decoded picture frames")
+    streams = media.probe_json(path, "-select_streams", "V:0", "-show_entries",
+                               "stream=width,height,pix_fmt,color_range,color_space,color_transfer,color_primaries")
+    return digest([streams["streams"], lines])
+
+
+def review_track(directory, state, episode, shot, track, start, end, note, derivative=None):
     source = media.local_result(directory, state, shot)
+    if derivative:
+        if track != "audio" or episode["episode_id"] in state.get("current_final", {}):
+            raise Error("Only an unlocked audio repair may inherit approved pictures")
+        shot_id = core.shot_key(shot)
+        base = state.get("reviews", {}).get(shot_id, {})
+        if base.get("decision") != "approve" or not base["start_frame"] <= start < end <= base["end_frame"]:
+            raise Error("Audio repair requires a reviewed picture interval")
+        path = source_path(directory, str(derivative))
+        source = {"file": str(path), "sha256": core.sha256(path)}
+        decoded = picture_digest(media.verified(base))
+        if decoded != picture_digest(path):
+            raise Error("Audio repair changed picture frames or timing")
     info = media.inspect_media(source["file"], "video", decode=True, count_frames=True)
     if source["sha256"] != info["sha256"]:
         raise Error("Original changed while reviewing the track")
     key, record = track_record(episode, shot, info, track, start, end, note)
+    if derivative:
+        record.update(tracks=["audio", "video"], parent_review=base["id"], parent_sha256=base["sha256"],
+                      picture_digest=decoded, audio_packet_digest=digest(media.packet_track(path, "audio")))
+        key = shot_id + "/audio-repair/" + digest(record)[:16]
     collection = state.setdefault("edit_tracks", {}).setdefault(episode["episode_id"], {})
     if key not in collection:
         collection[key] = dict(record, at=core.timestamp())
@@ -106,7 +134,14 @@ def sources(episode, state, delivery):
             bank[key + "/narration"] = {"shot": key, "kind": "audio", "tracks": ["audio"], "file": audio["file"],
                                         "sha256": audio["sha256"], "samples": [0, samples], "rate": rate}
     keys = {core.shot_key(s) for s in episode["shots"]}
-    bank.update({k: v for k, v in state.get("edit_tracks", {}).get(ep, {}).items() if v["shot"] in keys})
+    for name, track in state.get("edit_tracks", {}).get(ep, {}).items():
+        if track["shot"] not in keys:
+            continue
+        if "parent_review" in track:
+            parent = bank.get(track["shot"], {})
+            if (parent.get("review_id"), parent.get("sha256")) != (track["parent_review"], track["parent_sha256"]):
+                continue
+        bank[name] = track
     return bank, rough
 
 
@@ -213,14 +248,15 @@ def source_path(directory, name):
     return path
 
 
-def external_picture_cuts(directory, episode, timeline, bank, fps, master):
+def external_picture_cuts(directory, episode, timeline, bank, fps, master, *, historical=False):
     cuts = timeline.get("cuts")
     if not isinstance(cuts, list) or not cuts:
         raise Error("Final timeline needs picture cuts with shot, source_file, source_frames and output_frames")
     required = required_pictures(episode)
     problems, checked, pictures, sources_by_path, clocks = [], [], set(), {}, {}
     end = 0
-    if timeline.get("video_sha256") != master["sha256"]:
+    if (timeline.get("video_sha256") != master["sha256"]
+            and not (historical and "video_sha256" not in timeline)):
         problems.append("Timeline SHA-256 must identify the exact candidate video")
     if timeline.get("fps") != fps or timeline.get("frames") != master["video_frames"]:
         problems.append("Timeline fps or frame count differs from the edit or actual candidate")
@@ -249,14 +285,19 @@ def external_picture_cuts(directory, episode, timeline, bank, fps, master):
         row = {"shot": shot, "file": str(path), "sha256": sha, "source_frames": source, "output_frames": output}
         checked.append(row)
         allowed = [r for r in bank.values() if r["shot"] == shot and "video" in r["tracks"] and r["sha256"] == sha]
+        if historical and not allowed and shot in bank and bank[shot]["kind"] == "video":
+            parent = bank[shot]
+            decoded = picture_digest(media.verified(parent))
+            if picture_digest(path) == decoded and core.sha256(path) == sha:
+                allowed = [parent]
+                row.update(picture_digest=decoded, parent_sha256=parent["sha256"], audio_review="unverified")
         if not allowed:
             problems.append(shot + ": actual picture source has no matching approved file SHA-256")
         elif not any(r["frames"][0] <= source[0] < source[1] <= r["frames"][1] for r in allowed):
             problems.append(shot + ": source_frames exceed the approved interval")
         if "source_sha256" in cut and cut["source_sha256"] != sha:
             problems.append(shot + ": source_sha256 differs from the file on disk")
-        # A historical timeline can name an unregistered derivative. Check its actual frame range
-        # as evidence, while leaving its missing approval as a lock blocker.
+        # Verify the clock even when a derivative lacks approval.
         try:
             if not allowed or any(r["kind"] == "video" for r in allowed):
                 if path not in clocks:
@@ -281,7 +322,7 @@ def external_picture_cuts(directory, episode, timeline, bank, fps, master):
     return checked, problems
 
 
-def audit_candidate(directory, episode, state, delivery, timeline_path, master):
+def audit_candidate(directory, episode, state, delivery, timeline_path, master, *, historical=False):
     bank, rough = sources(episode, state, delivery)
     timeline = core.read_json(timeline_path)
     if (timeline.get("episode_id"), timeline.get("project_id")) != (episode["episode_id"], episode["project_id"]):
@@ -290,6 +331,7 @@ def audit_candidate(directory, episode, state, delivery, timeline_path, master):
         raise Error("Cannot determine the candidate's actual frame count")
     if timeline.get("base_manifest_sha256", delivery["manifest_sha256"]) != delivery["manifest_sha256"]:
         raise Error("Timeline belongs to a different review package")
+    warnings = []
     if timeline == rough:
         if master["sha256"] != rough["video"]["sha256"] or rough["mode"] != "rough-cut":
             raise Error("Only the exact rough-cut video may use the rough-cut render manifest")
@@ -330,9 +372,13 @@ def audit_candidate(directory, episode, state, delivery, timeline_path, master):
         ]
         problems = []
     else:
-        checked, problems = external_picture_cuts(directory, episode, timeline, bank, rough["fps"], master)
+        checked, problems = external_picture_cuts(directory, episode, timeline, bank, rough["fps"], master, historical=historical)
+        if historical and "video_sha256" not in timeline:
+            warnings.append("Historical timeline has no video checksum. Verified signed timeline and pinned master separately.")
+        warnings.extend(row["shot"] + ": identical decoded pictures only, derivative audio approval unverified"
+                        for row in checked if row.get("audio_review"))
     return {"episode": episode["episode_id"], "frames": master["video_frames"], "cuts": checked,
-            "problems": problems, "passed_checks": not problems}
+            "problems": problems, "passed_checks": not problems, "warnings": warnings}
 
 
 def require_approved_cut(report):

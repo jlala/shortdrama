@@ -59,10 +59,12 @@ preview取每镜头本地首帧，输出静态预演。rough-cut取显式选用�
 **连续镜组。** 同场且动作或对白连续的相邻镜在 `schedule` 中用可选字段 `group`（非空字符串，如 `SC02-wall`）标组号，成员各用 `stage_snapshot` 指向项目内场基准快照 JSON（相对项目根目录，建议 `3d/stages/<镜头>@<版本>.json`）。程序 `shortdrama.core.continuity` 按 `edit_order` 逐组校验：
 
 - 同组后镜必须在 `schedule.after` 中声明指向前一个组内镜头的 `frame` 或 `state` 依赖（含非空 `check`），否则报 `Continuity group ...`，保证组内按依赖串行、后镜等待前镜。
-- 快照 `schema_version` 为 `"1"`，`group` 与 `schedule.group` 一致，含 `stage`、`empty_plate`（`asset`、`file`、`sha256`，程序核对项目内空景文件哈希）、`wardrobe`、`time_of_day`，以及 `start`、`end` 两帧状态：`characters`（每位角色 `x`、`y`、`yaw_deg`，可选 `z`）、`props`（`holder` 与 `x`、`y`、`z`）、`camera`（`position`、`target` 三元坐标与 `lens_mm`）。示例见 [stage-snapshot.json](../../examples/stage-snapshot.json)。
+- 快照 `schema_version` 为 `"1"`，`shot` 必填且等于本镜的 `shot_id@revision`，`group` 与 `schedule.group` 一致，含 `stage`、`empty_plate`（`asset`、`file`、`sha256`，程序核对项目内空景文件哈希）、`wardrobe`、`time_of_day`，以及 `start`、`end` 两帧状态：`characters`（每位角色 `x`、`y`、`yaw_deg`，可选 `z`）、`props`（`holder` 与 `x`、`y`、`z`）、`camera`（`position`、`target` 三元坐标与 `lens_mm`）。示例见 [stage-snapshot.json](../../examples/stage-snapshot.json)。
 - 相邻组内镜头以前镜 `end` 对比后镜 `start`：`stage`、`wardrobe`、`time_of_day`、`empty_plate` 必须相同；出镜角色与道具集合一致，角色位移 ≤ 0.05 m、朝向差 ≤ 10°，道具持有者不变且位移 ≤ 0.05 m；至少两名角色时，两台相机须位于角色连线同一侧（不越 180° 轴线）且朝向角色。焦段与机位距离可变（同轴切近景）。
 
-**门禁位置。** `plan` 与摄影交单（`build_plan`）先校验；短剧画布报价准备（`canvas_video.prepare_quotes`，建卡与报价前）和旧版 `workflow quote/run` 在报价前再次校验；未通过直接报错，不进入建节点或报价。快照由方案 A 的 Blender 场基准脚本导出或按同一场景数据填写，程序不解析 `.blend`。
+**门禁位置。** 仅声明三维连续镜组的镜头使用场基准，二维项目保留原有依赖与输入指纹。程序对实际读取的快照字节计算 SHA-256，纳入镜头输入指纹，不解析 Blender 文件。组内的 `state` 换机位接续需提供实际剪点参考，或在依赖的 `derivation` 中绑定 `source_sha256`、`file_sha256` 和非空 `note`。实际画面与机位仍由审片人确认。
+
+`plan` 把快照及组内链错误列在 `storyboard_issues`，暂停该组和依赖镜，保留独立镜头排拍。摄影整单交付仍须通过完整检查。短剧画布建卡、报价与送拍检查就绪状态，旧入口 `workflow quote` 按请求范围核对，含排拍依赖的正式提交走 `pipeline dispatch`。
 
 ## 6. 批次与恢复
 
@@ -182,7 +184,7 @@ PYTHONPATH=src python3 -m shortdrama pipeline --project-dir projects/demo-work -
 
 可加 `prop` 框检查道具相对尺度。足部需要 `foot` 框及 `contact: [起帧, 结束帧]` 指定脚应着地不动的区间。透视、旋转、局部遮挡等都会影响估计。画面突变、近静止、运动反向及边缘轮廓消失或突现按帧记录。跟踪使用缩小的灰度帧与局部特征块，按源帧顺序，不对混合剪辑自动拆镜。单条超过 3600 帧需按镜头复核。
 
-**报告与决定。** `clear` 为已检查项未见告警，`review` 有疑点，`limited` 缺少空景或可跟踪特征，`error` 表示检查未完成。均保留审片员决定。看 `findings` 的零基半开帧区间和 `advice`，对照 `evidence.board` 与原片，`labels` 给出排列顺序。边缘结构的检测覆盖左上、上沿、右上、左右侧及下角，轮廓变化可能来自人物遮挡。空景比较采用相近构图下的方向边缘覆盖率，低于 0.80 或特征不足标待核，不能把数值解读为画面正确概率。大幅裁切、透视、换景和新露出的建筑必须逐一核实。没有绑定空景时补齐定稿参考，禁止把前镜画面当作空景。
+**报告与决定。** `clear` 为已检查项未见告警，`review` 有疑点，`limited` 表示运镜意图未识别、缺少空景或可跟踪特征不足，`error` 表示检查未完成。均保留审片员决定。看 `findings` 的零基半开帧区间和 `advice`，对照 `evidence.board` 与原片，`labels` 给出排列顺序。边缘结构的检测覆盖左上、上沿、右上、左右侧及下角，轮廓变化可能来自人物遮挡。空景比较采用相近构图下的方向边缘覆盖率，低于 0.80 或特征不足标待核，不能把数值解读为画面正确概率。大幅裁切、透视、换景和新露出的建筑必须逐一核实。没有绑定空景时补齐定稿参考，禁止把前镜画面当作空景。
 
 **两次复核。** 有定稿空景的镜头在 `review approve` 时按保留范围重抽首、中、末，最后一张必须和导出的 `end_frame - 1` 哈希相同。审片员先核真实画面，提交 `scene_note`（CLI 为 `--scene-note`），写明空景版本、可见地标与遮挡或透视依据。即梦短剧画布预演另将本镜空景和正式端帧、关键姿态放在一起，放行时导演也交 `scene_note`。缺证据时退回，不让错误尾帧变成下一镜的美术基准。旧审片记录保留，旧端帧进入新预演时按现行规则复查。换机位用新机位空景重构并记录来源，纯状态承接用 `kind: state`。
 
@@ -216,6 +218,8 @@ PYTHONPATH=src python3 -m shortdrama production --project-dir projects/demo-work
 渲染可执行时间线之前，逐镜核对 `edit_order` 覆盖情况、签收源文件 SHA-256 和选用区间。外部精剪候选提交时，每个画面剪点需给出镜号版本、源文件、源帧和成片帧段，两个帧段均为零基左闭右开区间。实用源文件须与签收原片或独立画面轨道的 SHA-256、签收帧段相符。外部局修文件完成单镜签收后再入剪。粗剪清单只用于原样采用的粗剪成片，候选 SHA-256 须与登记的粗剪包一致。
 
 `pin-final` 在登记成片和末帧前再次核对编辑已签收的时间线及实际成片，缺项、源件变动或帧段不符时中止。用 `PYTHONPATH=src python3 -m shortdrama pipeline --project-dir 项目目录 --episode E01 verify-final` 只读检查当前锁版，检查失败返回退出码 2，已有锁版记录仍保留。无本地分镜的历史成片沿用导入路径。单句修音仍按原定稿的画面保留证据验收。
+
+历史锁版的 `verify-final` 在已核验剪辑工单签收的时间线和锁版成片时，允许旧时间线缺少 `video_sha256`，并在 `warnings` 标记。显式哈希冲突仍失败。历史衍生源文件仅在解码画面、时序和签收区间匹配时继承画面核验，修音批准仍标待核。此兼容分支不用于新交单和 `pin-final`。新修音轨用 `review-track --audio-repair` 绑定画面父版本和音轨包摘要。
 
 #### 定剪对白审片
 

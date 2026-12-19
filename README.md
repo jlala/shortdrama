@@ -242,11 +242,36 @@ PYTHONPATH=src python3 -m shortdrama pipeline --project-dir 项目目录 --episo
 | 项目交接 | `overview` | 已确认的分集版本、文件和实际末帧，待审包、原任务号、各生成入口的净扣与占用 |
 | 查单镜积分 | `audit-credits --shot E01-SC01-SH001@v01` | 按原空间、画布、线程和运行号查本人账单，列出预扣、扣除与退还。默认查提交日（东八区），可用 `--date YYYY-MM-DD` 改查日期。此查询只读。 |
 | 从剧本开集 | `prepare --script story/E01.md` | 按时长预算生成 `shots/E01.json` 草稿。导演补景别、机位、提示词、素材引用与验收点，登记已就绪资产和接镜依据 |
+| 离线诊断 | `doctor` | 查看在剪版本、待审素材、依赖影响范围、轨道回执与锁版文件校验。无镜头表的存档集只核对成片文件 |
+| 接管历史素材 | `adopt --dry-run`、`adopt` | 预检或导入同版本选用素材。可用 `--manifest 文件` 指定其他已核实的原件。只登记候选 |
 | 看排拍顺序 | `plan` | 逐镜列出可拍项、等待对象、在途任务及待复查原因。拍摄顺序可与剪辑顺序不同 |
 | 自动推进 | `advance --watch` | 恢复、排拍、授权内提交、审片交接和合成。也可单独使用 `dispatch`、`resume` 或 `assemble` |
 | 登记实片审阅 | `review --shot E01-SC01-SH001@v01 --decision approve --end-frame 96 --note "已回看动作和收音"` | 绑定实际候选文件、选用帧段及末帧。退回用 `revise` 作决定，再用 `shortdrama production revise` 建新版本 |
 | 核验整集 | `verify-final` | 只读核对当前定稿的分镜版本、源文件 SHA-256、源帧和成片帧段。失败时列出缺项或冲突 |
 | 锁定整集 | `pin-final --version v01 --file out/final.mp4 --note "创作者已确认"` | 复核终剪使用的源件、帧段和审片结果，通过后登记成片校验值、实测时长、帧数和实际末帧 |
+
+### 从已有素材继续
+
+先运行 `PYTHONPATH=src python3 -m shortdrama pipeline --project-dir projects/demo-work --episode E01 doctor`。沿用同一组全局参数运行下列子命令。
+
+1. `adopt --dry-run` 仅读取当前剪辑顺序中的选用记录。已登记原片、旧版选用分别列为 `already_registered`、`different_revision`。若原片尚未选用，可指定 `adopt --dry-run --manifest intake.json`。清单示例如下，文件路径相对作品根目录，填写真实 SHA-256。
+2. 核对清单和预检结果后去掉 `--dry-run`。程序在项目锁内重新校验，复制原片、运行离线视觉检查，整批写入一次台账。文件冲突、未对账任务和已锁版集禁止接管。失败可能留下未登记的缓存或副本。重复导入同一来源不会重新登记。
+3. 运行 `doctor`、`review-queue`，沿依赖顺序审阅候选和剪点。已有选用不授予审片通过。缺少上游审片时先补齐实际依据，不从旧版推断新版本。接管本身不提交生成任务、不变更授权。继续自动推进前核对已有授权范围。
+
+```json
+{
+  "project_id": "demo-work",
+  "episode_id": "E01",
+  "candidates": {
+    "E01-SC01-SH001@v01": {
+      "file": "outputs/take.mp4",
+      "sha256": "替换为原件的完整校验值"
+    }
+  }
+}
+```
+
+未锁版集只修音时，可用 `review-track --shot E01-SC01-SH001@v01 --track audio --audio-repair media/new-voice.mp4 --start-frame 0 --end-frame 48 --note "已逐句对照画面回听"`。整条解码画面与时间必须匹配已审原片，范围不得超出原审片段。用返回的 `source` 在精剪中引用修音版，原片与接续末帧不变。已锁版集继续走原有独立返修流程。
 
 以下示例在新作品目录中从分集剧本开集。两个参数都放在子命令前，`--project-dir` 指向作品根目录，`--episode` 选该项目的一集。
 

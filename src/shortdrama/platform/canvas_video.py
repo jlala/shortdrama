@@ -107,6 +107,25 @@ def reference_specs(shot):
     return result
 
 
+def check_continuation(shot, link, managed):
+    """Check the actual slot, not just the local file in the art inventory."""
+    if managed and link["kind"] == "frame" and automatic_head(shot, link):
+        return
+    if managed:
+        specs = reference_specs(shot)
+        usage = specs[0]["usage"] if specs else None
+    else:
+        native = shot["video_request"].get("references")
+        if not isinstance(native, list) or not native or not isinstance(native[0], dict):
+            raise Error("缺少短剧画布接续参考")
+        usage = native[0].get("usage")
+        rid = core.novel_reference_id(shot, 0)
+        if not rid or not shot["references"] or shot["references"][0].get("novel_resource_id") != rid:
+            raise Error("本地接续图与画布引用未绑定")
+    if usage != "firstFrame" and not (link["kind"] == "state" and usage == "reference"):
+        raise Error("组内接续图须绑定至对应的首帧或换机位参考")
+
+
 def validate_design(shot):
     specs = reference_specs(shot)
     links = frame_sources(shot)
@@ -263,7 +282,15 @@ def prepare_quotes(directory, project, episode, state, plan, force):
     camera = flow.get("accepted", {}).get("cinematographer")
     if not camera or not enabled(directory, project):
         raise Error("Video-node sync requires confirmed cinematography on a short-drama canvas")
-    continuity.validate_groups(directory, episode)
+    # Revalidate only nodes that will be quoted or reused. Other groups may need repair.
+    targets = [item for item in plan["items"] if item["status"] in ("ready", "prepare_node")]
+    if not plan["items"]:
+        continuity.validate_groups(directory, episode)
+    elif targets and any((s.get("schedule") or {}).get("group") for s in core.batch_shots(episode)):
+        from shortdrama.orchestration.pipeline import build_plan
+        current = {item["shot"]: item for item in build_plan(directory, project, episode, state)["items"]}
+        if any(current.get(item["shot"]) != item for item in targets):
+            raise Error("Stale quote plan: recheck dependencies and stage snapshots")
     todo = [i for i in plan["items"] if i["status"] == "prepare_node" or (force and i["status"] == "ready")]
     registry = state.setdefault("video_nodes", {})
     quotes = {i["shot"]: {field: registry[i["shot"]][field] for field in ("node_id", "quote_credits", "quoted_at", "receipt")}

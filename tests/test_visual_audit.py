@@ -24,6 +24,13 @@ def evaluate(mode, bg, subject, **kwargs):
 
 
 class MotionTests(unittest.TestCase):
+    def test_unknown_camera_never_clears(self):
+        motion = rows([1.] * 6)
+        result = evaluate("auto", motion, motion)
+        self.assertEqual(result["status"], "limited")
+        self.assertIn("camera_intent", result["missing"])
+        self.assertEqual(evaluate("fixed", motion, motion)["status"], "clear")
+
     def test_camera_intent_and_regions(self):
         for text, expected in (("缓慢退镜", "pull"), ("推近", "push"), ("定机", "fixed"),
                                ("向右摇", "pan_right"), ("侧跟", "track"), ("推近再拉远", "mixed")):

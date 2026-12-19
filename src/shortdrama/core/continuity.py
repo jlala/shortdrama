@@ -1,4 +1,5 @@
 """Continuous shot groups: shared stage-baseline snapshots and cross-shot checks."""
+import hashlib
 import json
 import math
 import re
@@ -48,7 +49,8 @@ def _read_json(directory, name, where):
     if not path.is_file():
         raise _error(where + " not found: " + name)
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        raw = path.read_bytes()
+        return json.loads(raw.decode("utf-8")), hashlib.sha256(raw).hexdigest()
     except (OSError, ValueError) as exc:
         raise _error(where + " is not valid JSON: " + str(exc)) from None
 
@@ -100,13 +102,13 @@ def read_snapshot(directory, episode, shot, group):
     name = shot["schedule"].get("stage_snapshot")
     if not isinstance(name, str) or not name.strip():
         raise _error(key + ": continuous group shot requires schedule.stage_snapshot")
-    data = _read_json(directory, name, key + ": stage snapshot")
+    data, checksum = _read_json(directory, name, key + ": stage snapshot")
     where = key + ": stage snapshot"
     if not isinstance(data, dict) or data.get("schema_version") != "1":
         raise _error(where + " requires schema_version 1")
     if data.get("group") != group:
         raise _error(where + ": group differs from schedule.group")
-    if "shot" in data and data["shot"] != key:
+    if data.get("shot") != key:
         raise _error(where + ": shot differs from " + key)
     for field in ("stage", "wardrobe", "time_of_day"):
         if not isinstance(data.get(field), str) or not data[field].strip():
@@ -124,7 +126,7 @@ def read_snapshot(directory, episode, shot, group):
         raise _error(where + ".empty_plate.file not found: " + plate["file"])
     if core.sha256(plate_path) != plate["sha256"]:
         raise _error(where + ": empty plate file differs from its sha256")
-    return {"stage": data["stage"], "wardrobe": data["wardrobe"], "time_of_day": data["time_of_day"],
+    return {"sha256": checksum, "stage": data["stage"], "wardrobe": data["wardrobe"], "time_of_day": data["time_of_day"],
             "empty_plate": {"asset": plate["asset"], "file": plate["file"], "sha256": plate["sha256"]},
             "start": _state(data.get("start"), where + ".start"), "end": _state(data.get("end"), where + ".end")}
 
@@ -200,7 +202,7 @@ def compare_state(group, prev_key, prev_label, previous, key, label, current):
     _axis_check(group, prev_key, key, current["characters"], previous["camera"], current["camera"])
 
 
-def validate_groups(directory, episode):
+def validate_groups(directory, episode, *, hashes=None):
     """Gate: verify group dependency chains and shared stage-baseline snapshots."""
     core = _core()
     directory = Path(directory)
@@ -245,4 +247,29 @@ def validate_groups(directory, episode):
                 raise _error("Continuity group {}: {} empty_plate differs from {}".format(group, key, prev_key))
             compare_state(group, prev_key, "end", previous["end"], key, "start", snapshot["start"])
         result[group] = [key for _, key, _, _ in rows]
+        if hashes is not None:
+            hashes.update({key: snapshot["sha256"] for _, key, _, snapshot in rows})
     return result
+
+
+def inspect_groups(directory, episode):
+    """Isolate independent groups, retaining strict validation for each complete chain."""
+    core = _core()
+    groups, issues, hashes = {}, {}, {}
+    for shot in core.batch_shots(episode):
+        setup = shot.get("schedule")
+        if not isinstance(setup, dict) or "group" not in setup:
+            continue
+        group = setup["group"]
+        if not isinstance(group, str) or not group.strip():
+            issues[core.shot_key(shot)] = "schedule.group must be a non-empty string"
+            continue
+        groups.setdefault(group, []).append(shot)
+    for shots in groups.values():
+        keys = [core.shot_key(s) for s in shots]
+        try:
+            subset = dict(episode, shots=shots, edit_order=keys)
+            validate_groups(directory, subset, hashes=hashes)
+        except (core.WorkflowError, OSError) as exc:
+            issues.update(dict.fromkeys(keys, str(exc)))
+    return issues, hashes

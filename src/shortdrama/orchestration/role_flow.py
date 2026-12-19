@@ -434,6 +434,8 @@ def validate(directory, project, state, ep, role, path, graph_check, repair=None
             if canvas_video.enabled(directory, project) and shot.get("render_mode") != "still":
                 canvas_video.validate_design(shot)
         plan = graph_check(directory, project, data, state)
+        if plan.get("storyboard_issues"):
+            raise Error("Invalid storyboard: " + "; ".join(plan["storyboard_issues"].values()))
         if plan["handoff_reviews"]:
             raise Error("Update old episode-final references in the active shot versions before camera handoff")
         active = {i["shot"] for i in plan["items"]}

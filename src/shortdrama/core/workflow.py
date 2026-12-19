@@ -1297,6 +1297,19 @@ def jimeng_resume(directory, state, shot):
     return audit_download(directory, state, record, fresh=True)
 
 
+def register_selection(state, shot, result, *, reviewed=False):
+    """Candidate selection never grants approval or replaces a reviewed cut."""
+    previous = state["selected"].get(shot["shot_id"])
+    if previous and not reviewed:
+        prior = shot["shot_id"] + "@" + previous["revision"]
+        if state.get("reviews", {}).get(prior, {}).get("decision") == "approve":
+            if all(previous.get(k) == result.get(k) for k in ("revision", "file", "sha256")):
+                return previous
+            raise WorkflowError("Use pipeline review to replace an approved cut")
+    state["selected"][shot["shot_id"]] = result
+    return result
+
+
 def select_result(directory, state, shot, note):
     key = shot_key(shot)
     record = state["operations"].get(key)
@@ -1309,10 +1322,10 @@ def select_result(directory, state, shot, note):
         raise WorkflowError("The result has no confirmed resource_id")
     if sha256(path) != record.get("sha256"):
         raise WorkflowError("Selected file changed since download")
-    state["selected"][shot["shot_id"]] = {"revision": shot["revision"],
+    register_selection(state, shot, {"revision": shot["revision"],
         "resource_id": record["resource_id"], "file": str(path.resolve()),
         "sha256": record["sha256"],
-        "note": note, "selected_at": timestamp()}
+        "note": note, "selected_at": timestamp()})
     write_state(directory, state)
     return state["selected"][shot["shot_id"]]
 
@@ -1356,10 +1369,23 @@ def execute_step(command, directory, project, state, shot):
     return resume_shot(directory, state, shot)
 
 
+def check_targets(directory, project, episode, state, targets, identities=None):
+    scheduled = [shot_key(s) for s in targets if "schedule" in s]
+    if not scheduled:
+        return
+    from shortdrama.orchestration.pipeline import build_plan
+    items = {i["shot"]: i for i in build_plan(directory, project, episode, state)["items"]}
+    for key in scheduled:
+        if identities is not None and items.get(key, {}).get("inputs") != identities[key]:
+            raise WorkflowError(key + ": inputs changed during quotation")
+        if key not in items or items[key]["status"] != "ready":
+            reasons = items.get(key, {}).get("reasons", [])
+            raise WorkflowError(key + ": not ready for quotation or submission " + " ".join(reasons))
+
+
 def execute_batch(command, directory, project, episode, state):
     if command in ("quote", "run"):
-        from shortdrama.core import continuity
-        continuity.validate_groups(directory, episode)
+        check_targets(directory, project, episode, state, batch_shots(episode))
     results = []
     for shot in batch_shots(episode):
         key = shot_key(shot)
@@ -1448,8 +1474,7 @@ def main(argv=None):
                         result = select_result(directory, state, shot, args.note)
                     else:
                         if args.command in ("quote", "run"):
-                            from shortdrama.core import continuity
-                            continuity.validate_groups(directory, episode)
+                            check_targets(directory, project, episode, state, [shot])
                         result = execute_step(args.command, directory, project, state, shot)
                 print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0

@@ -262,6 +262,14 @@ def submit(directory, project, state, shots, identities, prepared=None, *, episo
             verify_previs(core.shot_key(shot), prepared[core.shot_key(shot)])
             core.check_budget(latest, state, shot, total)
         project = latest
+    if any((s.get("schedule") or {}).get("group") for s in shots):
+        sheet = core.episode_path(directory, episode_id)
+        if not sheet.is_file():
+            sheet = directory / "shots.json"
+        episode = core.read_json(sheet)
+        if episode.get("episode_id") != episode_id:
+            raise Error("Episode changed during quotation")
+        core.check_targets(directory, project, episode, state, shots, identities)
     flags = [arg for node in nodes for arg in ("--node-id", node)]
     batch_id = str(uuid.uuid4())
     keys = []

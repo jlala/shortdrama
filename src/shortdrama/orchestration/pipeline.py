@@ -18,7 +18,7 @@ from shortdrama.media import dialogue_audit as dialogue
 from shortdrama.media import finecut, scene_audit, shot_edits
 from shortdrama.media import shot_previs as previs
 from shortdrama.orchestration import episode_handoff as handoffs
-from shortdrama.orchestration import intake, review_queue
+from shortdrama.orchestration import intake, recovery, review_queue
 from shortdrama.orchestration import role_flow as roles
 from shortdrama.platform import canvas_assets, canvas_video, image_jobs, novel_batch
 
@@ -101,8 +101,10 @@ def build_plan(directory, project, episode, state):
     visual = previs.views(directory, project, episode, state) if art_accepted else {}
     previews = state.get("role_workflows", {}).get(episode.get("episode_id"), {}).get("previs", {})
     by_key = {core.shot_key(s): s for s in shots}
-    links = {key: dependencies(s) for key, s in by_key.items()}
-    continuity.validate_groups(directory, episode)
+    issues, snapshots = continuity.inspect_groups(directory, episode)
+    # Invalid groups cannot be scheduled. Leave incoming edges from downstream
+    # shots intact so that independent work remains visible and descendants wait.
+    links = {key: [] if key in issues else dependencies(shot) for key, shot in by_key.items()}
     graph = {key: [link["shot"] for link in deps if link["shot"] in by_key] for key, deps in links.items()}
     try:
         order = list(TopologicalSorter(graph).static_order())
@@ -130,6 +132,9 @@ def build_plan(directory, project, episode, state):
         review = state.get("reviews", {}).get(key)
         needs, sources = [], {}
         setup = shot.get("schedule")
+        if key in issues:
+            needs.append(issues[key])
+            setup = None
         if key in impact:
             row = impact[key]
             if row["relation"] == "direct":
@@ -138,9 +143,9 @@ def build_plan(directory, project, episode, state):
                                        "references":row["references"], "fix":"对照新交接单，新建镜头版本并更新接续引用"})
             else:
                 needs.append("等待接续复核：" + ", ".join(row["roots"]))
-        if setup is None:
+        if setup is None and key not in issues:
             needs.append("未登记排拍依赖")
-        elif not setup["assets_ready"]:
+        elif setup and not setup["assets_ready"]:
             needs.append("本镜素材待审")
         final = setup.get("from_final") if setup else None
         if final is not None:
@@ -169,6 +174,15 @@ def build_plan(directory, project, episode, state):
                 continue
             prior = state["reviews"][link["shot"]]
             sources[link["shot"]] = prior["id"]
+            same_group = setup and setup.get("group") and setup["group"] == by_key[link["shot"]]["schedule"].get("group")
+            if same_group:
+                if link["kind"] == "state" and not matches_frame(shot, link, prior["tail_sha256"], file_hash):
+                    needs.append("组内换机位须绑定实际剪点或登记接续首帧来源 " + link["shot"])
+                if project.get("generator") == "jimeng-novel" or managed_video:
+                    try:
+                        canvas_video.check_continuation(shot, link, managed_video)
+                    except Error as exc:
+                        needs.append(str(exc))
             if (link["kind"] == "frame" and not (managed_video and canvas_video.automatic_head(shot, link))
                     and not matches_frame(shot, link, prior["tail_sha256"], file_hash)):
                 needs.append("首帧须绑定 {} 的选用剪点".format(link["shot"]))
@@ -184,6 +198,8 @@ def build_plan(directory, project, episode, state):
         identity = fingerprint({"shot": shot, "sources": sources,
                                 "files": [file_hash(r["file"]) for r in shot["references"]
                                           if isinstance(r, dict) and isinstance(r.get("file"), str) and r["file"]]})
+        if key in snapshots:
+            identity = fingerprint({"inputs": identity, "stage_snapshot_sha256": snapshots[key]})
         video = state.get("video_nodes", {}).get(key, {}) if managed_video else {}
         phase = record.get("phase")
         if phase in ACTIVE:
@@ -220,6 +236,9 @@ def build_plan(directory, project, episode, state):
                 needs.append("待审源片缺失或校验值已变")
             else:
                 status = "await_review"
+        elif state["selected"].get(shot["shot_id"], {}).get("revision") == shot["revision"]:
+            status = "check_original"
+            needs.append("已有选用记录，先通过 adopt 核对来源并补审")
         elif shot.get("render_mode") == "still":
             status = "local_still" if any(r.get("file") for r in shot["references"]) else "waiting"
             if status == "waiting":
@@ -271,12 +290,12 @@ def build_plan(directory, project, episode, state):
             items[key]["previs_decision"] = {k: d[k] for k in ("id", "decision", "note", "receipt")}
         if video:
             items[key]["video_node"] = {k: video.get(k) for k in ("key", "node_id", "status", "quote_credits", "quoted_at", "receipt", "error")}
-    storyboard_issues = {}
+    storyboard_issues = dict(issues)
     for key, shot in by_key.items():
         try:
             media.validate_story_shot(shot)
         except Error as exc:
-            storyboard_issues[key] = str(exc)
+            storyboard_issues.setdefault(key, str(exc))
     return {"project_id": project["project_id"], "episode_id": episode.get("episode_id"), "storyboard_issues": storyboard_issues,
             "handoff_reviews":handoff_reviews,
             "shot_rework": roles.rejected_shots(shots, state, episode.get("episode_id"), node_revisions),
@@ -376,8 +395,8 @@ def review_shot(directory, project, episode, state, shot, decision, note, start,
             if evidence["image_hashes"][f"f{end-1}"] != review["tail_sha256"]:
                 raise Error("Extracted tail differs from scene evidence")
             review["scene_check"]["tail_sha256"] = review["tail_sha256"]
-        state["selected"][shot["shot_id"]] = {"revision": shot["revision"], "file": str(path),
-            "resource_id": record.get("resource_id"), "sha256": info["sha256"], "note": note, "selected_at": core.timestamp()}
+        core.register_selection(state, shot, {"revision": shot["revision"], "file": str(path),
+            "resource_id": record.get("resource_id"), "sha256": info["sha256"], "note": note, "selected_at": core.timestamp()}, reviewed=True)
     if repair_choice:
         review.update(repair=repair_choice, base_sha256=original["sha256"])
         state.setdefault("local_results", {})[key] = record
@@ -461,6 +480,8 @@ def dispatch(directory, project, episode, state, limit, *, prepare_nodes=True):
         key = core.shot_key(shot)
         state["operations"][key]["schedule_inputs"] = identities[key]
         core.write_state(directory, state)
+        if shot.get("schedule", {}).get("group"):
+            core.check_targets(directory, project, episode, state, [shot], identities)
         core.execute_step("run", directory, project, state, shot)
         done.append(key)
     return {"submitted": done}
@@ -496,7 +517,7 @@ def recover(directory, project, state, keys=None):
     return {"items": items, "errors": errors}
 
 
-def audit_final_pictures(directory, state, ep, info, flow):
+def audit_final_pictures(directory, state, ep, info, flow, *, historical=False):
     sheet_path = core.episode_path(directory, ep)
     if sheet_path.is_file():
         _, sheet = core.load_inputs(directory, ep)
@@ -521,7 +542,7 @@ def audit_final_pictures(directory, state, ep, info, flow):
             raise Error("Editor timeline has no signed file reference")
         signed = {"file": str(timeline), "sha256": ref["sha256"]}
         media.verified(signed)
-        report = finecut.audit_candidate(directory, sheet, state, delivery, timeline, info)
+        report = finecut.audit_candidate(directory, sheet, state, delivery, timeline, info, historical=historical)
         media.verified(signed)
         return report
 
@@ -1355,9 +1376,9 @@ def main(argv=None):
     produce.add_argument("--end-frame",type=int)
     image = sub.add_parser("image-result",help="Reconcile a specific missing or uncertain image job")
     image.add_argument("--job",required=True)
-    recovery = image.add_mutually_exclusive_group(required=True)
-    recovery.add_argument("--file",type=Path,help="Actual generated image for this job")
-    recovery.add_argument("--retry",action="store_true",help="Retry after verifying the original produced no usable image")
+    image_action = image.add_mutually_exclusive_group(required=True)
+    image_action.add_argument("--file",type=Path,help="Actual generated image for this job")
+    image_action.add_argument("--retry",action="store_true",help="Retry after verifying the original produced no usable image")
     image.add_argument("--provider",dest="image_provider",choices=roles.PROVIDERS,default=None,help="Record which image backend produced the file")
     image.add_argument("--note",required=True)
     begin = sub.add_parser("role-start", help="Use creative-role handoffs for this episode")
@@ -1399,6 +1420,10 @@ def main(argv=None):
     work_log.add_argument("--note",required=True)
     sub.add_parser("overview", help="Read pinned finals and original tasks across episodes")
     sub.add_parser("usage", help="Read token counts reported by CLI role calls for --episode")
+    sub.add_parser("doctor", help="Diagnose current versions, candidates, dependencies and track approvals offline")
+    adopt = sub.add_parser("adopt", help="Register verified historical candidates without approving or dispatching")
+    adopt.add_argument("--dry-run", action="store_true")
+    adopt.add_argument("--manifest", type=Path, help="Project-relative candidate manifest, defaults to exact selections")
     plan_cmd = sub.add_parser("plan", help="Read shooting readiness without submitting")
     plan_cmd.add_argument("--check-canvas", action="store_true", help="Read live status for registered short-drama video nodes")
     sub.add_parser("verify-final", help="Read-only check of the pinned episode's picture sources and frame ranges")
@@ -1432,6 +1457,7 @@ def main(argv=None):
     assembly.add_argument("--size", help="WIDTHxHEIGHT (defaults to the referenced package, or 720x1280)")
     assembly.add_argument("--timeline", type=Path, help="Render an editor handoff JSON against this review package")
     track = sub.add_parser("review-track", help="Approve a limited sound or picture interval of a registered take for editing")
+    track.add_argument("--audio-repair", type=Path, help="Reviewed replacement with identical decoded pictures")
     track.add_argument("--shot", required=True)
     track.add_argument("--track", choices=("audio", "video"), required=True)
     track.add_argument("--start-frame", type=int, required=True)
@@ -1552,7 +1578,7 @@ def main(argv=None):
             info = media.inspect_media(directory / final["file"], "video", decode=True, count_frames=True)
             if (info["sha256"], info["video_frames"]) != (final["sha256"], final["frames"]):
                 raise Error("Pinned master differs from its recorded file or frame count")
-            result = audit_final_pictures(directory, state, args.episode, info, roles.order(state, args.episode))
+            result = audit_final_pictures(directory, state, args.episode, info, roles.order(state, args.episode), historical=True)
             if result is None:
                 raise Error("Archived master has no production shot sheet")
             result["version"] = version
@@ -1577,6 +1603,21 @@ def main(argv=None):
                     result["preview"] = review_queue.comparison(directory,episode["episode_id"],rows[0],args.preview)
         elif args.command == "usage":
             result = roles.episode_usage(directory, args.episode)
+        elif args.command == "doctor":
+            state = core.load_state(directory, project)
+            result = recovery.doctor(directory, project, state, args.episode, build_plan)
+        elif args.command == "adopt":
+            def adopt_candidates():
+                config, episode = core.load_inputs(directory, args.episode)
+                state = core.load_state(directory, config)
+                manifest = core.read_json(roles.project_file(directory, str(args.manifest))) if args.manifest else None
+                return recovery.adopt(directory, state, episode, manifest, dry_run=args.dry_run)
+
+            if args.dry_run:
+                result = adopt_candidates()
+            else:
+                with core.project_lock(directory):
+                    result = adopt_candidates()
         elif args.command == "plan":
             project, episode = core.load_inputs(directory, args.episode)
             state = core.load_state(directory, project)
@@ -1683,7 +1724,7 @@ def main(argv=None):
                             raise Error("Unknown shot version: " + args.shot)
                         if args.command == "review-track":
                             result = finecut.review_track(directory, state, episode, shot, args.track,
-                                                         args.start_frame, args.end_frame, args.note)
+                                                         args.start_frame, args.end_frame, args.note, args.audio_repair)
                         else:
                             result = review_shot(directory, project, episode, state, shot, args.decision,
                                                  args.note, args.start_frame, args.end_frame, repair_choice=args.use_repair,

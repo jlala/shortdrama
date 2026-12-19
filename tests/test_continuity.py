@@ -28,6 +28,7 @@ class ContinuityTests(unittest.TestCase):
                       "wardrobe": "day", "time_of_day": "afternoon",
                       "start": copy.deepcopy(state), "end": copy.deepcopy(state)}
         self.second = copy.deepcopy(self.first)
+        self.first["shot"], self.second["shot"] = "A@v01", "B@v01"
         closer = {"position": [0.04, -4.05, 1.44], "target": [0.0, 0.0, 1.42], "lens_mm": 65}
         self.second["start"]["camera"] = closer
         self.second["end"]["camera"] = copy.deepcopy(closer)
@@ -68,6 +69,12 @@ class ContinuityTests(unittest.TestCase):
     def test_group_dependency_needs_frame_or_state_kind(self):
         self.episode["shots"][1]["schedule"]["after"][0]["kind"] = "reference"
         with self.assertRaisesRegex(core.WorkflowError, "kind frame or state"):
+            continuity.validate_groups(self.root, self.episode)
+
+    def test_snapshot_must_name_this_revision(self):
+        del self.second["shot"]
+        self.save_and_load()
+        with self.assertRaisesRegex(core.WorkflowError, "shot differs"):
             continuity.validate_groups(self.root, self.episode)
 
     def test_missing_stage_snapshot_rejected(self):

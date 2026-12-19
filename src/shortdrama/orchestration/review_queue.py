@@ -9,18 +9,14 @@ import tempfile
 from shortdrama.core import production as media
 from shortdrama.core import workflow as core
 from shortdrama.media import shot_edits
-from shortdrama.orchestration import role_flow as roles
+from shortdrama.orchestration import recovery, role_flow as roles
 
 
 def candidates(directory, project, state, episode, plan):
     items = {i["shot"]: i for i in plan["items"]}
     shots = core.batch_shots(episode)
-    children = {k: [] for k in items}
+    impact = recovery.downstream(shots)
     ep = episode["episode_id"]
-    for shot in shots:
-        for link in (shot.get("schedule") or {}).get("after", []):
-            if link["shot"] in children:
-                children[link["shot"]].append(core.shot_key(shot))
     result = []
     for i, shot in enumerate(shots):
         key = core.shot_key(shot)
@@ -32,13 +28,7 @@ def candidates(directory, project, state, episode, plan):
             link["shot"]: state.get("reviews", {}).get(link["shot"])
             for link in (shot.get("schedule") or {}).get("after", [])
         }
-        affected = set()
-        pending = list(children[key])
-        while pending:
-            child = pending.pop()
-            if child not in affected:
-                affected.add(child)
-                pending.extend(children[child])
+        affected = impact.get(key, [])
         alternatives = []
         for name, flow in shot_edits.matching_repairs(state, episode, shot, base).items():
             edit = flow["accepted"].get("film-editor", {}).get("details", {})

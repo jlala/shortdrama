@@ -93,20 +93,42 @@ class PipelineTests(unittest.TestCase):
                               "camera": {"position": [0.0, -4.0, 1.4], "target": [0.0, 0.0, 1.4], "lens_mm": 32}},
                     "end": {"characters": {"actor_a": {"x": 0.0, "y": 0.0, "yaw_deg": 0}}, "props": {},
                             "camera": {"position": [0.0, -4.0, 1.4], "target": [0.0, 0.0, 1.4], "lens_mm": 32}}}
-        media.write_json(self.root / "stage.json", snapshot)
+        def plan():
+            return pipe.build_plan(self.root, self.project, self.ep, self.state)
+
         for shot in self.shots[:2]:
-            shot["schedule"].update(group="SC02-wall", stage_snapshot="stage.json")
-        pipe.build_plan(self.root, self.project, self.ep, self.state)
-        self.shots[2]["schedule"].update(group="SC02-wall", stage_snapshot="stage.json")
-        self.shots[2]["schedule"]["after"] = []
-        with self.assertRaisesRegex(core.WorkflowError, "Continuity group SC02-wall"):
-            pipe.build_plan(self.root, self.project, self.ep, self.state)
-        self.shots[2]["schedule"]["after"] = [{"shot": "B@v01", "kind": "frame", "check": "tail"}]
-        self.assertEqual(["A@v01", "B@v01", "C@v01"],
-                         [item["shot"] for item in pipe.build_plan(self.root, self.project, self.ep, self.state)["items"]])
+            path = shot["shot_id"] + ".json"
+            media.write_json(self.root / path, dict(snapshot, shot=core.shot_key(shot)))
+            shot["schedule"].update(group="SC02-wall", stage_snapshot=path)
+        original = plan()["items"][0]["inputs"]
+        snapshot["end"]["camera"]["lens_mm"] = 60
+        media.write_json(self.root / "A.json", dict(snapshot, shot="A@v01"))
+        self.assertNotEqual(original, plan()["items"][0]["inputs"])
+        with self.assertRaisesRegex(core.WorkflowError, "inputs changed"):
+            core.check_targets(self.root, self.project, self.ep, self.state, [self.shots[0]], {"A@v01": original})
+        self.shots[1]["schedule"]["after"][0]["kind"] = "state"
+        current = plan()["items"][0]["inputs"]
+        tail = self.root / "tail.png"
+        tail.write_bytes(b"reviewed tail")
+        take = self.root / "take.mp4"
+        take.write_bytes(b"reviewed video")
+        self.state["selected"]["A"] = {"revision": "v01", "sha256": core.sha256(take), "file": str(take)}
+        self.state["reviews"] = {"A@v01": dict(self.state["selected"]["A"], decision="approve", id="review",
+                                                 tail=str(tail), tail_sha256=core.sha256(tail), inputs=current)}
+        self.assertEqual(plan()["items"][1]["status"], "waiting")
+        self.shots[1]["references"] = [{"file": str(tail), "novel_resource_id": "123"}]
+        self.shots[1]["video_request"]["references"] = [{"usage": "reference", "ref": "resource:123"}]
+        self.assertIn("B@v01", plan()["ready"])
+        self.shots[1]["video_request"]["references"][0]["usage"] = "lastFrame"
+        self.assertNotIn("B@v01", plan()["ready"])
+        self.shots[1]["schedule"]["after"] = []
+        self.assertIn("Continuity group SC02-wall", plan()["storyboard_issues"]["B@v01"])
+        self.assertEqual(plan()["ready"], ["C@v01"])
+        core.check_targets(self.root, self.project, self.ep, self.state, [self.shots[2]])
+        with self.assertRaisesRegex(core.WorkflowError, "not ready"):
+            core.check_targets(self.root, self.project, self.ep, self.state, [self.shots[0]])
         self.shots[1]["schedule"]["group"] = "  "
-        with self.assertRaisesRegex(core.WorkflowError, "schedule.group"):
-            pipe.build_plan(self.root, self.project, self.ep, self.state)
+        self.assertIn("schedule.group", plan()["storyboard_issues"]["B@v01"])
 
     def test_plan_checks_canvas_and_exact_final_handoff_without_writing_state(self):
         video = self.root / "final.mp4"
@@ -370,6 +392,93 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(result["released_credits"], "4")
         self.assertNotIn("C@v01", stored["operations"])
         self.assertEqual(stored["unsent_history"][0]["operation"]["node_id"], "3")
+
+    def test_historical_candidate_adoption(self):
+        try:
+            ffmpeg = media.tool("ffmpeg")
+            media.tool("ffprobe")
+        except core.WorkflowError as exc:
+            self.skipTest(str(exc))
+        video = self.root / "local.mp4"
+        media.execute([ffmpeg, "-v", "error", "-f", "lavfi", "-i", "color=red:s=96x64:r=24:d=1",
+                       "-f", "lavfi", "-i", "sine=frequency=300:duration=1", "-c:v", "libx264", str(video)])
+        ref = {"revision": "v01", "file": str(video), "sha256": core.sha256(video)}
+        self.state["selected"].update(A=ref, B=dict(ref, revision="old"))
+        core.write_state(self.root, self.state)
+        state_file = self.root / "state.json"
+        before = state_file.read_bytes()
+        report = self.cli("doctor")
+        self.assertEqual(report["items"][0]["downstream"], ["B@v01"])
+        self.assertNotIn("A@v01", report["ready"])
+        preview = self.cli("adopt", "--dry-run")
+        self.assertEqual(preview["skipped"]["B@v01"], "different_revision")
+        self.assertEqual(preview["candidates"]["A@v01"]["video_frames"], 24)
+        self.assertFalse((self.root / "media").exists())
+        self.assertEqual(before, state_file.read_bytes())
+        self.cli("adopt")
+        after = state_file.read_bytes()
+        self.assertEqual(self.cli("adopt")["candidates"], {})
+        self.assertEqual(after, state_file.read_bytes())
+        self.assertFalse(core.read_json(state_file).get("reviews"))
+        self.assertEqual([i["status"] for i in self.cli("plan")["items"]], ["await_review", "waiting", "ready"])
+        self.cli("review", "--shot", "A@v01", "--decision", "approve", "--end-frame", "22", "--note", "played")
+        self.assertIn("B@v01", self.cli("plan")["ready"])
+        sound = self.root / "sound.mp4"
+        media.execute([ffmpeg, "-v", "error", "-i", str(video), "-f", "lavfi", "-i",
+                       "sine=frequency=600:duration=1", "-map", "0:v", "-map", "1:a", "-c:v", "copy", str(sound)])
+        args = ["review-track", "--shot", "A@v01", "--track", "audio", "--start-frame", "1",
+                "--end-frame", "22", "--note", "played", "--audio-repair", "sound.mp4"]
+        receipt = self.cli(*args)
+        self.assertEqual(receipt["parent_sha256"], ref["sha256"])
+        self.assertEqual(receipt["tracks"], ["audio", "video"])
+        self.assertEqual(receipt, self.cli(*args))
+        self.assertIn("parent_sha256", self.cli("doctor")["items"][0]["track_receipts"][receipt["source"]])
+        from shortdrama.media import finecut
+        from shortdrama.orchestration import recovery
+        state = core.read_json(state_file)
+        bank = {"A@v01": dict(ref, shot="A@v01", tracks=["video"], frames=[0, 22], kind="video")}
+        cut = {"shot": "A@v01", "source_file": "sound.mp4", "source_frames": [0, 22], "output_frames": [0, 22]}
+        timeline = {"cuts": [cut], "fps": 24, "frames": 22}
+        def audit(historical):
+            return finecut.external_picture_cuts(self.root, dict(self.ep, edit_order=["A@v01"]), timeline,
+                                                 bank, 24, {"sha256": "master", "video_frames": 22},
+                                                 historical=historical)
+        self.assertEqual(len(audit(False)[1]), 2)
+        cuts, problems = audit(True)
+        self.assertFalse(problems)
+        self.assertEqual(cuts[0]["audio_review"], "unverified")
+        timeline["video_sha256"] = "wrong"
+        self.assertTrue(audit(True)[1])
+        timeline["video_sha256"] = "master"
+        bank[receipt["source"]] = receipt
+        self.assertIn("approved interval", audit(False)[1][0])
+        cut.update(source_frames=[1, 22], output_frames=[0, 22])
+        self.assertFalse(audit(False)[1])
+        with self.assertRaisesRegex(core.WorkflowError, "replace an approved"):
+            core.register_selection(state, self.shots[0], dict(ref, sha256="bad"))
+        state["current_final"] = {"E01": "v01"}
+        with self.assertRaisesRegex(core.WorkflowError, "unlocked"):
+            recovery.adopt(self.root, state, self.ep, dry_run=False)
+        state.pop("current_final")
+        wrong = self.root / "wrong.mp4"
+        media.execute([ffmpeg, "-v", "error", "-f", "lavfi", "-i", "color=blue:s=96x64:r=24:d=1", str(wrong)])
+        with self.assertRaisesRegex(core.WorkflowError, "changed picture"):
+            finecut.review_track(self.root, state, self.ep, self.shots[0], "audio", 1, 22, "played", wrong)
+
+    def test_adoption_conflict_is_atomic(self):
+        from shortdrama.orchestration import recovery
+        candidate = self.root / "take.mp4"
+        candidate.write_bytes(b"unverified")
+        ref = {"file": "take.mp4", "sha256": core.sha256(candidate)}
+        manifest = {"project_id": "test", "episode_id": "E01", "candidates": {"A@v01": ref}}
+        self.state["operations"]["A@v01"] = {"phase": "needs_check"}
+        with self.assertRaisesRegex(core.WorkflowError, "reconcile"):
+            recovery.adopt(self.root, self.state, self.ep, manifest, dry_run=False)
+        self.state["operations"].clear()
+        ref["sha256"] = "0" * 64
+        with self.assertRaisesRegex(core.WorkflowError, "changed"):
+            recovery.adopt(self.root, self.state, self.ep, manifest, dry_run=False)
+        self.assertFalse((self.root / "state.json").exists())
 
     def test_full_local_entry_points_review_dependency_render_and_pin(self):
         try:
