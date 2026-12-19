@@ -6,6 +6,29 @@
 
 ## 项目级生产入口
 
+### 查看制作进度和历史版本
+
+从仓库根目录执行。省略 `--episode` 查看整部作品，加上集号可查看单集版本和候选来源。
+
+```bash
+export PYTHONPATH=src
+python3 -m shortdrama pipeline --project-dir projects/demo-work summary --markdown
+python3 -m shortdrama pipeline --project-dir projects/demo-work --episode E01 summary
+```
+
+`summary` 从镜头表和台账即时生成，只读、不连接平台。JSON 列出新旧镜头、在剪状态、候选来源、审片、轨道回执编号和各版成片。历史审片通过仅说明该版本曾通过，当前进度以在剪镜头重新核对的结果为准。没有镜头表的归档集单独列出锁版。常规 `--brief-output` 有排拍结果时也附进度统计。
+
+### 创建可迁移副本
+
+```bash
+export PYTHONPATH=src
+python3 -m shortdrama pipeline --project-dir projects/demo-work migrate --to projects/demo-copy --dry-run
+python3 -m shortdrama pipeline --project-dir projects/demo-work migrate --to projects/demo-copy
+python3 -m shortdrama pipeline --project-dir projects/demo-copy doctor
+```
+
+目标必须是新目录。先查看预检的容量、排除项和外部引用。迁移保留源目录，副本关闭付费生成，`.shortdrama-paths.json` 须随副本保留。逐集执行 `verify-final` 核对有镜头表的正式成片，确认交接后只在选定的一个工作目录续作。详细边界见[规范版本与迁移](docs/workflow/workflow-execution-spec.md#规范版本与迁移)。
+
 ### 一句话开工
 
 在已有 `project.json` 的作品目录上使用 `produce`。它把原话保存为简报，确定集号和工单类型，再由总导演按工单持续运行。先查看工单可加 `--open-only`。

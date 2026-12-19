@@ -14,7 +14,7 @@ import wave
 from pathlib import Path
 from uuid import uuid4
 
-from shortdrama.core import production as media
+from shortdrama.core import portable, production as media
 from shortdrama.core import workflow as core
 from shortdrama.paths import ASR_SCRIPT
 
@@ -433,7 +433,7 @@ def listening_sheet(report):
 
 
 def audit(directory, spec):
-    key = digest(spec)
+    key = digest(portable.identity(directory, spec))
     root = directory/"role-work"/spec["episode"]/"dialogue-audit"/key
     root.mkdir(parents=True, exist_ok=True)
     with core.project_lock(root, wait=True):

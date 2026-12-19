@@ -24,6 +24,7 @@ import urllib.request
 import uuid
 from datetime import datetime, timezone
 
+from shortdrama.core import portable
 from shortdrama.paths import TOOLS_DIR
 
 
@@ -38,6 +39,8 @@ def timestamp():
 def read_json(path):
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(value, dict):
+            value = portable.decode(path, value)
     except (OSError, ValueError) as exc:
         raise WorkflowError("Cannot read {}: {}".format(path, exc))
     if not isinstance(value, dict):
@@ -115,7 +118,10 @@ def validate_inputs(project, episode, episode_id=None):
 def load_state(directory, project):
     path = directory / "state.json"
     if not path.exists():
-        return {"schema_version": "1", "project_id": project["project_id"], "operations": {}, "selected": {}}
+        state = {"schema_version": "1", "project_id": project["project_id"], "operations": {}, "selected": {}}
+        if project.get("path_storage") == portable.FORMAT:
+            state["path_storage"] = portable.FORMAT
+        return state
     state = read_json(path)
     if state.get("schema_version") != "1" or state.get("project_id") != project["project_id"]:
         raise WorkflowError("State schema or project_id does not match")
@@ -129,7 +135,8 @@ def write_state(directory, state):
     descriptor, temporary = tempfile.mkstemp(prefix=".state-", suffix=".json", dir=str(directory))
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            json.dump(state, stream, ensure_ascii=False, indent=2, allow_nan=False)
+            stored = portable.encode(directory, state) if state.get("path_storage") == portable.FORMAT else state
+            json.dump(stored, stream, ensure_ascii=False, indent=2, allow_nan=False)
             stream.write("\n")
             stream.flush()
             os.fsync(stream.fileno())
@@ -1373,7 +1380,7 @@ def check_targets(directory, project, episode, state, targets, identities=None):
     scheduled = [shot_key(s) for s in targets if "schedule" in s]
     if not scheduled:
         return
-    from shortdrama.orchestration.pipeline import build_plan
+    from shortdrama.orchestration.scheduling import build_plan
     items = {i["shot"]: i for i in build_plan(directory, project, episode, state)["items"]}
     for key in scheduled:
         if identities is not None and items.get(key, {}).get("inputs") != identities[key]:

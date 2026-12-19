@@ -8,11 +8,11 @@ import subprocess
 import tempfile
 import uuid
 
-from shortdrama.core import production as media
+from shortdrama.core import portable, production as media
 from shortdrama.core import workflow as core
 from shortdrama.media import dialogue_audit as dialogue
 from shortdrama.media import dialogue_edit, finecut, shot_edits, visual_audit
-from shortdrama.orchestration import av_script, episode_handoff as handoffs
+from shortdrama.orchestration import av_script, episode_handoff as handoffs, policy
 from shortdrama.paths import SKILLS_DIR
 from shortdrama.platform import canvas_assets, canvas_video, image_jobs
 
@@ -120,7 +120,9 @@ def start(directory, project, state, ep, brief, previous=None, *, standalone=Fal
             if persist:
                 core.write_state(directory,state)
     else:
-        workflows[ep] = {"brief": str(path), "previous": previous, "accepted": {}, "history": []}
+        rules = policy.normalize(project.get("production_policy"))
+        workflows[ep] = {"brief": str(path), "previous": previous, "accepted": {}, "history": [],
+                         "production_policy": rules}
         if previous:
             version = state["current_final"][previous]
             stamp = handoffs.materialize(directory, project, state, previous, version)
@@ -194,6 +196,8 @@ def context(directory, project, state, ep, repair=None):
             if ref and (not Path(ref["file"]).is_file() or core.sha256(Path(ref["file"])) != ref["sha256"]):
                 raise Error("A bound repair input changed: " + ref["file"])
         return flow, {**facts, change.get("kind", "dialogue_fix"): change}
+    if flow.get("production_policy", policy.LEGACY) != policy.LEGACY:
+        facts["production_policy"] = policy.normalize(flow["production_policy"])
     facts.update(episode_target_seconds=media.episode_target(project), fps=media.planning_fps(project))
     previous = flow.get("previous")
     if previous:
@@ -240,7 +244,7 @@ def cursor(directory, project, state, ep, repair=None, *, shot_rework=None):
             previous = facts["previous_final"]
             old_file = state["finals"][previous["episode"]][previous["version"]]["file"]
             basis_facts = dict(facts, previous_final=dict(previous,file=old_file))
-        basis = [role, basis_facts, upstream, delivery, feedback]
+        basis = portable.identity(directory, [role, basis_facts, upstream, delivery, feedback])
         if role == "quality-reviewer":
             rec = flow["accepted"].get(role, {})
             stamp = flow.get("dialogue_audit")
@@ -248,7 +252,7 @@ def cursor(directory, project, state, ep, repair=None, *, shot_rework=None):
                       and "dialogue" not in rec["details"] and rec["basis"] == digest(basis) and current(rec))
             spec = None if legacy else dialogue.request(project, state, ep, repair, flow)
             if spec:
-                if not dialogue.valid(stamp, dialogue.digest(spec)):
+                if not dialogue.valid(stamp, dialogue.digest(portable.identity(directory, spec))):
                     return "dialogue_audit", None, upstream
                 basis.append(stamp["report"]["sha256"])
         if canvas_version:

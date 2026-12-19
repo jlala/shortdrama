@@ -1,34 +1,29 @@
 """Scheduling and handoff for local short-drama projects. See README for the CLI."""
-import argparse
 import copy
-import hashlib
 import json
 import sys
 import tempfile
 import time
 import subprocess
 from concurrent.futures import ThreadPoolExecutor, wait
-from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 
 from shortdrama.core import continuity
 from shortdrama.core import production as media
 from shortdrama.core import workflow as core
 from shortdrama.media import dialogue_audit as dialogue
-from shortdrama.media import entrance, finecut, scene_audit, shot_edits, visual_audit
+from shortdrama.media import finecut, scene_audit, shot_edits, visual_audit
 from shortdrama.media import shot_previs as previs
 from shortdrama.orchestration import episode_handoff as handoffs
-from shortdrama.orchestration import intake, recovery, review_queue
+from shortdrama.orchestration import intake, migration, policy, progress, recovery, review_queue
 from shortdrama.orchestration import role_flow as roles
+from shortdrama.orchestration.pipeline_cli import parser_for_pipeline
+from shortdrama.orchestration.scheduling import (
+    ACTIVE, build_plan, dependencies as dependencies, fingerprint, matches_frame as matches_frame,
+)
 from shortdrama.platform import canvas_assets, canvas_video, image_jobs, novel_batch
 
 Error = core.WorkflowError
-ACTIVE = {"submitting", "submitted", "needs_check", "ready"}
-
-
-def fingerprint(value):
-    return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False,
-                                     separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
 def prepare(directory, project, episode_id, script):
@@ -48,6 +43,9 @@ def prepare(directory, project, episode_id, script):
     episode = {"schema_version": "0.2", "project_id": project["project_id"], "episode_id": episode_id,
                "edit_order": [core.shot_key(s) for s in shots], "shots": shots}
     path = core.episode_path(directory, episode_id)
+    rules = (core.read_json(path).get("production_policy") if path.exists() else project.get("production_policy"))
+    if rules is not None:
+        episode["production_policy"] = policy.normalize(rules)
     if path.exists():
         if core.read_json(path) != episode:
             raise Error("Existing shot sheet differs; keep authored work and revise it explicitly")
@@ -55,268 +53,6 @@ def prepare(directory, project, episode_id, script):
         path.parent.mkdir(parents=True, exist_ok=True)
         media.write_json(path, episode)
     return {"file": str(path), "shots": len(shots), "frames": timing["total_frames"], "fps": timing["fps"]}
-
-
-def dependencies(shot):
-    setup = shot.get("schedule")
-    if setup is None:
-        return []
-    if not isinstance(setup, dict) or type(setup.get("assets_ready")) is not bool or not isinstance(setup.get("after"), list):
-        raise Error(core.shot_key(shot) + ": schedule requires assets_ready and after")
-    group = setup.get("group")
-    if group is not None and (not isinstance(group, str) or not group.strip()):
-        raise Error(core.shot_key(shot) + ": schedule.group must be a non-empty string")
-    links = setup["after"]
-    for link in links:
-        if (not isinstance(link, dict) or not isinstance(link.get("shot"), str)
-                or link.get("kind") not in ("frame", "state")
-                or not isinstance(link.get("check"), str) or not link["check"].strip()):
-            raise Error(core.shot_key(shot) + ": each dependency needs shot@revision, kind and check")
-        if "cut" in link:
-            cut = link["cut"]
-            if cut == "continuous" and link["kind"] == "frame" and "derivation" not in link:
-                continue
-            if cut == "reframe" and link["kind"] == "state" and isinstance(link.get("derivation"), dict):
-                continue
-            if cut == "scene_change" and link["kind"] == "state":
-                continue
-            raise Error(core.shot_key(shot) + ": inconsistent cut, dependency kind or derivation")
-    return links
-
-
-def matches_frame(shot, link, source_hash, file_hash):
-    refs = shot["references"]
-    first = refs[0] if refs and isinstance(refs[0], dict) else {}
-    actual = file_hash(first["file"]) if isinstance(first.get("file"), str) else None
-    if actual and actual == source_hash:
-        return link.get("cut") != "reframe"
-    derived = link.get("derivation")
-    return bool(actual and isinstance(derived, dict) and derived.get("source_sha256") == source_hash
-                and derived.get("file_sha256") == actual and isinstance(derived.get("note"), str)
-                and derived["note"].strip())
-
-
-def build_plan(directory, project, episode, state):
-    shots = core.batch_shots(episode)
-    managed_video = (episode.get("episode_id") in state.get("role_workflows", {})
-                     and canvas_video.enabled(directory, project))
-    binding = canvas_assets.target(directory, project) if managed_video else None
-    camera_id, retained = None, {}
-    if managed_video:
-        camera = state["role_workflows"][episode["episode_id"]]["accepted"].get("cinematographer", {})
-        camera_id = camera.get("id")
-        retained = camera.get("details", {}).get("retained_video_receipts", {})
-    art_accepted = managed_video and "art-director" in state["role_workflows"][episode["episode_id"]]["accepted"]
-    visual = previs.views(directory, project, episode, state) if art_accepted else {}
-    previews = state.get("role_workflows", {}).get(episode.get("episode_id"), {}).get("previs", {})
-    by_key = {core.shot_key(s): s for s in shots}
-    issues, snapshots = continuity.inspect_groups(directory, episode)
-    # Invalid groups cannot be scheduled. Leave incoming edges from downstream
-    # shots intact so that independent work remains visible and descendants wait.
-    links = {key: [] if key in issues else dependencies(shot) for key, shot in by_key.items()}
-    graph = {key: [link["shot"] for link in deps if link["shot"] in by_key] for key, deps in links.items()}
-    try:
-        order = list(TopologicalSorter(graph).static_order())
-    except CycleError as exc:
-        raise Error("Cyclic shooting dependencies: " + " -> ".join(exc.args[1])) from None
-    items = {}
-    handoff_reviews = handoffs.stale_shots(directory, state, episode)
-    checks = {}
-    if state.get("handoff_checks", {}).get(episode.get("episode_id")):
-        for row in handoffs.stale_shots(directory, state, episode, include_confirmed=True):
-            checks[row["shot"]] = [r for r in row["references"] if r["confirmed"]]
-    impact = {r["shot"]:r for r in handoff_reviews}
-    node_revisions = []
-    hashes = {}
-
-    def file_hash(name):
-        path = (directory / name).resolve()
-        if path not in hashes:
-            hashes[path] = core.sha256(path) if path.is_file() else None
-        return hashes[path]
-
-    for key in order:
-        shot = by_key[key]
-        record = state["operations"].get(key, {})
-        review = state.get("reviews", {}).get(key)
-        needs, sources = [], {}
-        setup = shot.get("schedule")
-        if key in issues:
-            needs.append(issues[key])
-            setup = None
-        if key in impact:
-            row = impact[key]
-            if row["relation"] == "direct":
-                needs.append("前集已换版，复核本镜的旧定稿引用")
-                node_revisions.append({"owner":"cinematographer", "location":key, "issue":needs[-1],
-                                       "references":row["references"], "fix":"对照新交接单，新建镜头版本并更新接续引用"})
-            else:
-                needs.append("等待接续复核：" + ", ".join(row["roots"]))
-        if setup is None and key not in issues:
-            needs.append("未登记排拍依赖")
-        elif setup and not setup["assets_ready"]:
-            needs.append("本镜素材待审")
-        final = setup.get("from_final") if setup else None
-        if final is not None:
-            if (not isinstance(final, dict) or final.get("kind") not in ("state", "frame")
-                    or not all(isinstance(final.get(k), str) and final[k].strip() for k in ("episode", "version", "check"))):
-                raise Error(key + ": from_final requires episode, version, kind and check")
-            ep, version = final["episode"], final["version"]
-            base = state.get("finals", {}).get(ep, {}).get(version)
-            checked = any(r["episode"] == ep and r["old_version"] == version for r in checks.get(key, []))
-            master = base.get("file") if base else None
-            if checked and state.get("episode_handoffs", {}).get(ep, {}).get(version):
-                old = handoffs.read(state["episode_handoffs"][ep][version], verify_assets=False)
-                master = old["video"]["file"]
-            if (not base or (state.get("current_final", {}).get(ep) != version and not checked)
-                    or file_hash(master) != base["sha256"] or file_hash(base["tail"]) != base["tail_sha256"]):
-                needs.append("核对前集定稿 {}@{} · {}".format(ep, version, final["check"]))
-            else:
-                sources["final:" + ep] = fingerprint(base)
-                if (final["kind"] == "frame" and not (managed_video and canvas_video.automatic_head(shot, final))
-                        and not matches_frame(shot, final, base["tail_sha256"], file_hash)):
-                    needs.append("首帧须绑定前集定稿末帧")
-        for link in links[key]:
-            source = items.get(link["shot"])
-            if not source or source["status"] != "approved":
-                needs.append("等待 {} · {}".format(link["shot"], link["check"]))
-                continue
-            prior = state["reviews"][link["shot"]]
-            sources[link["shot"]] = prior["id"]
-            same_group = setup and setup.get("group") and setup["group"] == by_key[link["shot"]]["schedule"].get("group")
-            if same_group and link.get("cut") == "scene_change":
-                needs.append("换场须另起镜组")
-            if same_group or link.get("cut") in ("continuous", "reframe"):
-                if link["kind"] == "state" and not matches_frame(shot, link, prior["tail_sha256"], file_hash):
-                    needs.append("换机位须绑定实际剪点或登记接续首帧来源 " + link["shot"])
-                if project.get("generator") == "jimeng-novel" or managed_video:
-                    try:
-                        canvas_video.check_continuation(shot, link, managed_video)
-                    except Error as exc:
-                        needs.append(str(exc))
-            if (link["kind"] == "frame" and not (managed_video and canvas_video.automatic_head(shot, link))
-                    and not matches_frame(shot, link, prior["tail_sha256"], file_hash)):
-                needs.append("首帧须绑定 {} 的选用剪点".format(link["shot"]))
-        for index, ref in enumerate(shot["references"]):
-            if (isinstance(ref, dict) and not ref.get("file")
-                    and (managed_video or project.get("generator") == "jimeng-novel")
-                    and core.novel_reference_id(shot, index)):
-                continue
-            if not isinstance(ref, dict) or not (ref.get("resource_id") or
-                    (isinstance(ref.get("file"), str) and file_hash(ref["file"]))):
-                needs.append("镜头参考文件或资源缺失")
-                break
-        identity = fingerprint({"shot": shot, "sources": sources,
-                                "files": [file_hash(r["file"]) for r in shot["references"]
-                                          if isinstance(r, dict) and isinstance(r.get("file"), str) and r["file"]]})
-        if key in snapshots:
-            identity = fingerprint({"inputs": identity, "stage_snapshot_sha256": snapshots[key]})
-        video = state.get("video_nodes", {}).get(key, {}) if managed_video else {}
-        phase = record.get("phase")
-        if phase in ACTIVE:
-            status = "in_flight" if phase not in ("needs_check", "submitting") else "check_original"
-        elif phase == "failed":
-            status = "failed"
-        elif review and review["decision"] == "revise":
-            status = "revise"
-        elif needs:
-            status = "waiting" if setup is not None else "unplanned"
-        elif review:
-            chosen = state["selected"].get(shot["shot_id"], {})
-            valid = (review["inputs"] == identity and chosen.get("revision") == shot["revision"]
-                     and chosen.get("sha256") == review["sha256"] and file_hash(review["file"]) == review["sha256"]
-                     and file_hash(review["tail"]) == review["tail_sha256"])
-            proof = review.get("scene_check")
-            if proof:
-                valid = valid and (
-                    proof.get("video_sha256") == review["sha256"]
-                    and proof.get("frame_range") == [review["start_frame"], review["end_frame"]]
-                    and proof.get("tail_sha256") == review["tail_sha256"]
-                    and all(file_hash(ref["file"]) == ref["sha256"] for ref in proof["plates"])
-                )
-                if not valid:
-                    needs.append("空景或实际剪点与验收证据不符，暂停后镜接续")
-            status = "approved" if valid else "recheck"
-            if not valid:
-                needs.append("选用、引用、媒体或实际剪点已变")
-        elif key in state.get("local_results", {}) or phase == "downloaded":
-            candidate = state.get("local_results", {}).get(key) or record
-            if (not candidate.get("file") or not candidate.get("sha256")
-                    or file_hash(candidate["file"]) != candidate["sha256"]):
-                status = "check_original"
-                needs.append("待审源片缺失或校验值已变")
-            else:
-                status = "await_review"
-        elif state["selected"].get(shot["shot_id"], {}).get("revision") == shot["revision"]:
-            status = "check_original"
-            needs.append("已有选用记录，先通过 adopt 核对来源并补审")
-        elif shot.get("render_mode") == "still":
-            status = "local_still" if any(r.get("file") for r in shot["references"]) else "waiting"
-            if status == "waiting":
-                needs.append("静帧镜头待导入本地图")
-        else:
-            generator = "jimeng-novel" if managed_video else project.get("generator", "dreamina")
-            if not managed_video:
-                try:
-                    entrance.check_local(directory, shot)
-                except Error as exc:
-                    needs.append(str(exc))
-            request = shot["video_request"]
-            required = {"dreamina": ("mode", "model", "prompt", "duration", "ratio", "resolution"),
-                        "jimeng-novel": ("modelId", "prompt", "duration", "resolution"),
-                        "kling": ("mode", "prompt"), "jimeng": ("mode", "prompt")}
-            if generator not in required:
-                needs.append("未知生成入口 " + str(generator))
-            else:
-                missing = [k for k in required[generator] if not request.get(k)]
-                if missing:
-                    needs.append("待填生成设置 " + ", ".join(missing))
-                if generator == "jimeng-novel" and not managed_video and not shot.get("novel_node_id"):
-                    needs.append("待绑定短剧画布视频节点")
-            status = "waiting" if needs else "ready"
-            if status == "ready" and managed_video:
-                if camera_id is None:
-                    status = "await_camera"
-                elif video and video.get("inputs") != identity:
-                    status = "previs_rework"
-                    reason = "原节点已冻结镜头输入，换端帧或接续来源须新增镜头版本"
-                    needs.append(reason)
-                    node_revisions.append({"owner": "cinematographer", "location": key, "issue": reason,
-                                           "node": video["key"], "fix": "保留原节点，提交新版分镜并重新预演"})
-                elif (visual_stage := previs.stage(previews.get(key, {}), visual[key])) != "approved":
-                    status = visual_stage
-                    entry = previews.get(key, {})
-                    needs.extend(entry.get("material", {}).get("issues", []))
-                    needs.append(entry.get("decision", {}).get("note") if status == "previs_rework" else
-                                 "等待本镜预演材料或导演验收")
-                elif (video.get("previs_id") != previews[key]["decision"]["id"]
-                        or video.get("status") != "quoted" or video.get("inputs") != identity or video.get("binding") != binding
-                        or (video.get("camera_id") != camera_id and retained.get(key) != video.get("receipt_sha256"))
-                        or not video.get("receipt") or not video.get("receipt_sha256")
-                        or file_hash(video["receipt"]) != video["receipt_sha256"]):
-                    status = "prepare_node"
-        items[key] = {"shot": key, "status": status, "reasons": needs, "inputs": identity,
-                      "source_reviews": sources, "phase": phase, "task": record.get("generation_id") or record.get("submit_id")}
-        if status == "await_review" and candidate.get("visual_audit"):
-            items[key]["visual_audit"] = candidate["visual_audit"]
-        if checks.get(key):
-            items[key]["continuity_checks"] = [r["confirmed"] for r in checks[key]]
-        if key in previews and previews[key].get("decision"):
-            d = previews[key]["decision"]
-            items[key]["previs_decision"] = {k: d[k] for k in ("id", "decision", "note", "receipt")}
-        if video:
-            items[key]["video_node"] = {k: video.get(k) for k in ("key", "node_id", "status", "quote_credits", "quoted_at", "receipt", "error")}
-    storyboard_issues = dict(issues)
-    for key, shot in by_key.items():
-        try:
-            media.validate_story_shot(shot)
-        except Error as exc:
-            storyboard_issues.setdefault(key, str(exc))
-    return {"project_id": project["project_id"], "episode_id": episode.get("episode_id"), "storyboard_issues": storyboard_issues,
-            "handoff_reviews":handoff_reviews,
-            "shot_rework": roles.rejected_shots(shots, state, episode.get("episode_id"), node_revisions),
-            "episode_target_seconds": project.get("episode_target_seconds"), "items": [items[key] for key in by_key],
-            "ready": [key for key in by_key if items[key]["status"] == "ready"]}
 
 
 def extract_frame(folder, path, checksum, frame):
@@ -1124,6 +860,8 @@ def brief_output(directory, ep, result):
         for item in plan["items"]:
             by_status.setdefault(item["status"], []).append(item["shot"])
         brief["shots"] = by_status
+        if "production_policy" in plan:
+            brief["progress"] = progress.counts(plan)
         audits = {item["shot"]: item["visual_audit"] for item in plan["items"] if item.get("visual_audit")}
         if audits:
             brief["visual_audits"] = audits
@@ -1372,127 +1110,7 @@ def drive(directory, args, *, retry_blocked_once=False):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(prog="shortdrama pipeline", description="Operate a short-drama production project")
-    parser.add_argument("--project-dir", type=Path, required=True)
-    parser.add_argument("--episode", help="Use shots/EPISODE.json; default is shots.json")
-    parser.add_argument("--repair", help="Operate a named dialogue correction independently of the full episode")
-    parser.add_argument("--provider", choices=roles.PROVIDER_OPTIONS, default=None, help="Director/image backend: auto, codex, or gemini")
-    sub = parser.add_subparsers(dest="command", required=True)
-    catalog = sub.add_parser("roles", help="List the six repository skills and their outputs")
-    catalog.add_argument("--role", choices=roles.ROLES, help="Read one complete skill")
-    av = sub.add_parser("av-script", help="Validate and export a director AV script without changing production")
-    av.add_argument("--script", required=True, help="Episode Markdown")
-    av.add_argument("--direction", required=True, help="Director JSON containing av_beats")
-    produce = sub.add_parser("produce", help="Open and run a production order from one natural-language request")
-    produce.add_argument("request")
-    produce.add_argument("--open-only",action="store_true",help="Create or locate the order without running roles")
-    produce.add_argument("--shot", help="Single-shot repair target (shot@revision)")
-    produce.add_argument("--base-file",type=Path)
-    produce.add_argument("--replacement-audio",type=Path)
-    produce.add_argument("--start-frame",type=int)
-    produce.add_argument("--end-frame",type=int)
-    image = sub.add_parser("image-result",help="Reconcile a specific missing or uncertain image job")
-    image.add_argument("--job",required=True)
-    image_action = image.add_mutually_exclusive_group(required=True)
-    image_action.add_argument("--file",type=Path,help="Actual generated image for this job")
-    image_action.add_argument("--retry",action="store_true",help="Retry after verifying the original produced no usable image")
-    image.add_argument("--provider",dest="image_provider",choices=roles.PROVIDERS,default=None,help="Record which image backend produced the file")
-    image.add_argument("--note",required=True)
-    begin = sub.add_parser("role-start", help="Use creative-role handoffs for this episode")
-    begin.add_argument("--brief", required=True)
-    origin = begin.add_mutually_exclusive_group()
-    origin.add_argument("--from-episode", help="Use this pinned predecessor instead of the preceding numbered episode")
-    origin.add_argument("--standalone", action="store_true", help="Start without a preceding episode handoff")
-    begin.add_argument("--kind", choices=("dialogue_fix","picture_fix"), default="dialogue_fix")
-    begin.add_argument("--shot", help="Bind the repair to a single active take")
-    begin.add_argument("--base-file", help="Repair baseline MP4 (default: this episode's pinned final)")
-    begin.add_argument("--start-frame", type=int, help="First affected frame of the repair baseline")
-    begin.add_argument("--end-frame", type=int, help="Exclusive end frame of the repair")
-    begin.add_argument("--replacement-audio", help="Optional local ready-mixed audio for the repair interval")
-    role_task = sub.add_parser("role-task", help="Load the current skill, inputs, expected output and task ID")
-    role_task.add_argument("--shot", help="Read a specific pending visual rehearsal handoff")
-    video = sub.add_parser("sync-video-nodes", help="Prepare and re-quote the accepted episode's eligible short-drama nodes")
-    video.add_argument("--revise", metavar="NOTE", help="Return the confirmed sheet to camera for a new revision")
-    sync = sub.add_parser("sync-assets", help="Resume or reverify the accepted art against its short-drama canvas")
-    sync.add_argument("--revise", metavar="NOTE", help="Return a conflicting sync to art direction for a new asset version")
-    audit = sub.add_parser("dialogue-audit", help="Transcribe the actual cut and compare with approved dialogue")
-    audit.add_argument("--file", type=Path, help="Standalone candidate MP4")
-    audit.add_argument("--script", type=Path, help="Approved dialogue script for the standalone candidate")
-    audit.add_argument("--name", action="append", default=[], help="Additional proper name for standalone comparison")
-    sub.add_parser("role-run", help="Run one pending role with the selected director backend (codex or gemini)")
-    done = sub.add_parser("role-submit", help="Validate and hand off a locally authored role deliverable")
-    done.add_argument("role", choices=roles.ROLES)
-    done.add_argument("--task-id", required=True)
-    done.add_argument("--file", type=Path, required=True)
-    done.add_argument("--note", required=True)
-    check = sub.add_parser("review-handoff", help="Record a shot-level continuity recheck against the new final")
-    for option in ("shot","from-episode","version","token","note"):
-        check.add_argument("--"+option, required=True)
-    hand = sub.add_parser("handoff", help="Read or backfill the selected final version’s continuity handoff")
-    hand.add_argument("--version", help="Defaults to the current final version")
-    hand.add_argument("--evidence", type=Path, help="Attach version-bound continuity evidence to a historical master")
-    work_log = sub.add_parser("work-log", help="Record actual human minutes against a production stop")
-    work_log.add_argument("--stop",required=True)
-    work_log.add_argument("--minutes",type=int,required=True)
-    work_log.add_argument("--note",required=True)
-    sub.add_parser("overview", help="Read pinned finals and original tasks across episodes")
-    sub.add_parser("usage", help="Read token counts reported by CLI role calls for --episode")
-    sub.add_parser("doctor", help="Diagnose current versions, candidates, dependencies and track approvals offline")
-    adopt = sub.add_parser("adopt", help="Register verified historical candidates without approving or dispatching")
-    adopt.add_argument("--dry-run", action="store_true")
-    adopt.add_argument("--manifest", type=Path, help="Project-relative candidate manifest, defaults to exact selections")
-    plan_cmd = sub.add_parser("plan", help="Read shooting readiness without submitting")
-    plan_cmd.add_argument("--check-canvas", action="store_true", help="Read live status for registered short-drama video nodes")
-    sub.add_parser("verify-final", help="Read-only check of the pinned episode's picture sources and frame ranges")
-    sub.add_parser("resume", help="Recover original tasks across the project")
-    audit = sub.add_parser("audit-credits", help="Read billing history for one original short-drama run")
-    audit.add_argument("--shot", required=True, help="shot@revision")
-    audit.add_argument("--date", help="Billing date in UTC+8 (defaults to the original submission date)")
-    queue = sub.add_parser("review-queue", help="List pending cuts, local alternatives and downstream shots")
-    queue.add_argument("--shot", help="Limit to one pending shot revision")
-    queue.add_argument("--preview", metavar="REPAIR", help="Render original and repair in cut context")
-    sub.add_parser("episode-report", help="Show this episode's recorded costs, adopted ranges and stop times")
-    receipt = sub.add_parser("attach-receipt", help="Restore a missing native batch receipt")
-    receipt.add_argument("--batch", required=True)
-    receipt.add_argument("--file", required=True, type=Path)
-    unsent = sub.add_parser("reconcile-unsent", help="Release an uncertain native item verified absent from task and billing history")
-    unsent.add_argument("--shot", required=True, help="shot@revision")
-    unsent.add_argument("--evidence", required=True)
-    sub.add_parser("prepare").add_argument("--script", type=Path, required=True)
-    sub.add_parser("dispatch").add_argument("--max-in-flight", type=int)
-    a = sub.add_parser("advance", help="Resume, schedule authorized shots, or assemble after review")
-    a.add_argument("--watch", action="store_true", help="Poll until work needs a decision or the episode is assembled")
-    a.add_argument("--run-roles", action="store_true", help="Invoke the selected director backend for successive ready role tasks")
-    for command in (role_task, plan_cmd, a, produce):
-        command.add_argument("--brief-output", action="store_true", help="Show actionable status and a local reference to the full JSON")
-    for command in (a,produce):
-        command.add_argument("--poll-seconds",type=int,default=20)
-        command.add_argument("--max-in-flight",type=int)
-        command.add_argument("--size",default="720x1280")
-        command.add_argument("--max-reworks",type=int,default=3,help="Maximum automatic final-QC returns in this invocation")
-    assembly = sub.add_parser("assemble")
-    assembly.add_argument("--size", help="WIDTHxHEIGHT (defaults to the referenced package, or 720x1280)")
-    assembly.add_argument("--timeline", type=Path, help="Render an editor handoff JSON against this review package")
-    track = sub.add_parser("review-track", help="Approve a limited sound or picture interval of a registered take for editing")
-    track.add_argument("--audio-repair", type=Path, help="Reviewed replacement with identical decoded pictures")
-    track.add_argument("--shot", required=True)
-    track.add_argument("--track", choices=("audio", "video"), required=True)
-    track.add_argument("--start-frame", type=int, required=True)
-    track.add_argument("--end-frame", type=int, required=True)
-    track.add_argument("--note", required=True)
-    r = sub.add_parser("review")
-    r.add_argument("--shot", required=True, help="shot@revision")
-    r.add_argument("--scene-note", help="Evidence comparing the retained cut to its approved environment")
-    r.add_argument("--use-repair", help="Adopt an exact QC-approved local shot repair")
-    r.add_argument("--candidate-sha256", help="Identify the original or repaired file reviewed")
-    r.add_argument("--decision", choices=("approve", "revise"), required=True)
-    r.add_argument("--start-frame", type=int, default=0)
-    r.add_argument("--end-frame", type=int, required=True, help="Exclusive source frame")
-    r.add_argument("--note", required=True)
-    f = sub.add_parser("pin-final")
-    f.add_argument("--file", type=Path, required=True)
-    f.add_argument("--version", required=True)
-    f.add_argument("--note", required=True)
+    parser = parser_for_pipeline()
     args = parser.parse_args(argv)
     directory = args.project_dir.resolve()
     try:
@@ -1620,6 +1238,16 @@ def main(argv=None):
                     result["preview"] = review_queue.comparison(directory,episode["episode_id"],rows[0],args.preview)
         elif args.command == "usage":
             result = roles.episode_usage(directory, args.episode)
+        elif args.command == "summary":
+            result = progress.summary(directory, project, core.load_state(directory, project), args.episode,
+                                      plan_final_status)
+            if args.markdown:
+                print(progress.markdown(result))
+                return 2 if result["errors"] else 0
+        elif args.command == "migrate":
+            if args.episode:
+                raise Error("Migration copies the whole project. Omit --episode")
+            result = migration.migrate(directory, args.to, args.dry_run)
         elif args.command == "doctor":
             state = core.load_state(directory, project)
             result = recovery.doctor(directory, project, state, args.episode, build_plan)

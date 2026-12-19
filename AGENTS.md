@@ -8,7 +8,7 @@
 - `src/shortdrama/core/`：`workflow.py`（平台适配、预算、提交、恢复、下载与选用）、`production.py`（本地导入、旁白、分镜导出、预演、粗剪与打包）。
 - `src/shortdrama/platform/`：`novel_batch.py`（短剧画布已绑定视频节点的批次执行与对账）、`canvas_assets.py`（美术定稿后的短剧画布上传、版本绑卡、回读与回执）、`canvas_video.py`（摄影分镜验收后按就绪镜头创建视频节点、回读核价与授权提交）、`image_jobs.py`（美术、摄影缺图生图工单与结果签收）。
 - `src/shortdrama/media/`：`shot_previs.py`（宫格与动态预演）、`shot_edits.py`（单镜局部修画）、`finecut.py`（整集精剪与时间线重建）、`dialogue_audit.py` / `dialogue_edit.py` / `dialogue_asr.py`（定剪对白识别、审校与单句返修）。
-- `src/shortdrama/orchestration/`：`pipeline.py`（按依赖排拍、自动推进、实片审阅和分集交接）、`role_flow.py`（管理 `.agents/skills/` 下六个角色工单、文件验收、版本与返修）、`intake.py`（自然语言建单与路由）、`episode_handoff.py`（跨集交接与换版复核）、`review_queue.py`（单镜待审队列与对照预览）。
+- `src/shortdrama/orchestration/`：`pipeline.py`（自动推进、实片审阅和分集交接）、`pipeline_cli.py`（命令参数）、`scheduling.py`（按依赖排拍）、`progress.py`（分集摘要与版本索引）、`policy.py`（分集制作规范）、`migration.py`（迁移副本）、`role_flow.py`（管理 `.agents/skills/` 下六个角色工单、文件验收、版本与返修）、`intake.py`（自然语言建单与路由）、`episode_handoff.py`（跨集交接与换版复核）、`review_queue.py`（单镜待审队列与对照预览）。
 - 自然语言制作请求可用 `PYTHONPATH=src python3 -m shortdrama pipeline --project-dir 项目目录 produce --brief-output "请求"` 建单并续跑，`--open-only` 只开工。美术、摄影缺图时依各自 Skill 提交生图请求并在候选返回后验收。
 - 由一个总导演 Agent 按本次请求选择工序。开新集走完整六角色流程；已有定稿或候选只修一句对白时，定位原句与源帧范围，用 `--repair 工单名` 进入剪辑、审片两步。总导演每张工单只加载当前角色 Skill，以简报、定稿快照、资产与审片回执承接工作。桌面发起常规制作时使用 `produce --brief-output`，恢复已开工的集时使用 `advance --watch --run-roles --brief-output`，让同一进程处理等待与调度。桌面侧复用已启动的进程，在结果到达、状态改变或需要创作者处理时取回输出。创作者的新决定随对应简报、交付说明或返修工单登记；需要核图、试听或查看错误时，从摘要引用打开对应原件。扩大到剧情、重拍或改画面时重新界定范围。
 - 单镜待审与局部修画见 `PYTHONPATH=src python3 -m shortdrama pipeline review-queue` 和 `produce --shot`，分集费用与采用范围见 `episode-report`。局修以独立候选交付，单镜选用由 `review` 登记。
@@ -37,7 +37,9 @@ projects/<作品标识>/
 └── state.json       # 工具维护的项目状态与台账（勿手工覆盖）
 ```
 
-迁移既有本地作品到 `projects/<作品标识>/` 时，只需保持目录内相对路径一致，并核对确认成品、交接单或 `project.json` / `shots/` 中引用的外部绝对路径（如有）即可。
+续作先用 `pipeline summary` 查看分集、在剪版本和锁版，再按需查 `doctor` 和 `episode-report`。新工单按项目设置冻结制作规范，旧集保持原有要求，详见[规范版本与迁移](docs/workflow/workflow-execution-spec.md#规范版本与迁移)。
+
+迁移既有作品先运行 `pipeline migrate --to 新目录 --dry-run`。核对外部引用、未对账任务和排除项后创建独立副本，保留源项目。交接前检查副本的锁版、实际末帧和来源，禁止直接替换已签收文件内的路径或继承原项目付费授权。
 
 ## 开发命令与测试
 

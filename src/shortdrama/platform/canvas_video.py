@@ -287,7 +287,7 @@ def prepare_quotes(directory, project, episode, state, plan, force):
     if not plan["items"]:
         continuity.validate_groups(directory, episode)
     elif targets and any(continuity.requires_recheck(s) for s in core.batch_shots(episode)):
-        from shortdrama.orchestration.pipeline import build_plan
+        from shortdrama.orchestration.scheduling import build_plan
         current = {item["shot"]: item for item in build_plan(directory, project, episode, state)["items"]}
         if any(current.get(item["shot"]) != item for item in targets):
             raise Error("Stale quote plan: recheck dependencies and stage snapshots")
