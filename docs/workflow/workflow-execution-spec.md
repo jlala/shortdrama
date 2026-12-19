@@ -54,6 +54,16 @@ preview取每镜头本地首帧，输出静态预演。rough-cut取显式选用�
 
 输出检查包含完整解码、实际时长、尺寸、编码和哈希。render.json保存来源版本、文件哈希、实际媒体信息、生成来源/费用记录以及待人工审阅标记。每次新建导出目录；未完成的渲染没有成功manifest，不可打包成成功结果。
 
+[Blender 三维预演与构图基准](ai-short-drama-workflow.md#blender-三维预演与构图基准)沿用摄影工单的预演字段。构图静帧用 `previs.still`，按动作顺序排列的姿态图片用 `previs.poses`，已导出的动态 GIF 用 `previs.gif`。`.blend`、`.glb`、相机名、源帧号和供审阅的 MP4 随项目预演记录保存。`previs.gif` 校验 GIF 编码。经过验收的正式图片按现有 `references` 契约绑定。MP4 用于送拍时，由支持视频参考的模式和入口单独绑定，按实际回读登记。美术工单继续用既有图片资产类型和版本键。
+
+**连续镜组。** 同场且动作或对白连续的相邻镜在 `schedule` 中用可选字段 `group`（非空字符串，如 `SC02-wall`）标组号，成员各用 `stage_snapshot` 指向项目内场基准快照 JSON（相对项目根目录，建议 `3d/stages/<镜头>@<版本>.json`）。程序 `shortdrama.core.continuity` 按 `edit_order` 逐组校验：
+
+- 同组后镜必须在 `schedule.after` 中声明指向前一个组内镜头的 `frame` 或 `state` 依赖（含非空 `check`），否则报 `Continuity group ...`，保证组内按依赖串行、后镜等待前镜。
+- 快照 `schema_version` 为 `"1"`，`group` 与 `schedule.group` 一致，含 `stage`、`empty_plate`（`asset`、`file`、`sha256`，程序核对项目内空景文件哈希）、`wardrobe`、`time_of_day`，以及 `start`、`end` 两帧状态：`characters`（每位角色 `x`、`y`、`yaw_deg`，可选 `z`）、`props`（`holder` 与 `x`、`y`、`z`）、`camera`（`position`、`target` 三元坐标与 `lens_mm`）。示例见 [stage-snapshot.json](../../examples/stage-snapshot.json)。
+- 相邻组内镜头以前镜 `end` 对比后镜 `start`：`stage`、`wardrobe`、`time_of_day`、`empty_plate` 必须相同；出镜角色与道具集合一致，角色位移 ≤ 0.05 m、朝向差 ≤ 10°，道具持有者不变且位移 ≤ 0.05 m；至少两名角色时，两台相机须位于角色连线同一侧（不越 180° 轴线）且朝向角色。焦段与机位距离可变（同轴切近景）。
+
+**门禁位置。** `plan` 与摄影交单（`build_plan`）先校验；短剧画布报价准备（`canvas_video.prepare_quotes`，建卡与报价前）和旧版 `workflow quote/run` 在报价前再次校验；未通过直接报错，不进入建节点或报价。快照由方案 A 的 Blender 场基准脚本导出或按同一场景数据填写，程序不解析 `.blend`。
+
 ## 6. 批次与恢复
 
 `shortdrama workflow` 的 save/quote/run/resume 增加 `--all`，按 `edit_order` 串行处理，失败时停止并报告镜头。quote/run 跳过已经提交、完成、失败或受理不确定的旧版本；resume 只查有原 submitId 的任务。不会因重跑批次而重复付费生成。
@@ -73,7 +83,7 @@ preview取每镜头本地首帧，输出静态预演。rough-cut取显式选用�
 | 编剧 | Markdown 可由 `timing_plan` 读取，每场含排演节拍。验收说明交代因果、对白与时长判断 |
 | 导演 | JSON 的 `scenes` 对应原剧本场号，包含 `scene`、`purpose`、`blocking`、`sound`、`handoff` 和逐段 `av_beats`，通过后输出[视听脚本](#视听脚本) |
 | 美术 | `assets` 每项有唯一版本化 `id`、`kind`、`look` 和实际可解码的 `files`。纯文字等无资产任务可用 `no_assets_reason` 说明 |
-| 摄影分镜 | 采用现有镜头 schema，补每镜 `asset_ids` 与 `schedule`。程序验证分镜字段、时长、依赖和资产版本，通过后安装到 `shots/集号.json`。有操作或审片历史的镜头保留旧版本，返修时新建版本 |
+| 摄影分镜 | 采用现有镜头 schema，补每镜 `asset_ids` 与 `schedule`（连续镜组用 `schedule.group` 标组、组内后镜以 `schedule.after` 串接前镜）。程序验证分镜字段、时长、依赖、组内链与资产版本，通过后安装到 `shots/集号.json`。有操作或审片历史的镜头保留旧版本，返修时新建版本 |
 | 单镜审片 | 候选可完整解码、与原任务匹配后派给审片员，提供源文件、哈希、原任务及验收点。approve 按实际源帧区间放行；revise 的镜号、帧段、依据与受影响的接续镜可由 `plan.shot_rework` 查到。摄影按该范围提交新版，独立镜头沿原表继续 |
 | 剪辑 | 绑定本次审片包 `base_manifest_sha256`，交 `video`、`subtitles`、`timeline` 及文本 `edit_notes`。也可只交可执行的 `timeline` 与 `edit_notes`，由主进程生成候选、核对实测帧数和音轨终点并记录各文件摘要 |
 | 整集审片 | `video_sha256` 绑定剪辑候选，`checks` 的五个证据项均为含 `status` 和 `evidence` 的对象。pass 要求各项通过且无待修项。revise 逐项给出角色英文名 `owner`、`location`、`issue` 和 `fix`，从最早受影响的角色续作 |

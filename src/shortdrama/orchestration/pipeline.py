@@ -11,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor, wait
 from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 
+from shortdrama.core import continuity
 from shortdrama.core import production as media
 from shortdrama.core import workflow as core
 from shortdrama.media import dialogue_audit as dialogue
@@ -62,6 +63,9 @@ def dependencies(shot):
         return []
     if not isinstance(setup, dict) or type(setup.get("assets_ready")) is not bool or not isinstance(setup.get("after"), list):
         raise Error(core.shot_key(shot) + ": schedule requires assets_ready and after")
+    group = setup.get("group")
+    if group is not None and (not isinstance(group, str) or not group.strip()):
+        raise Error(core.shot_key(shot) + ": schedule.group must be a non-empty string")
     links = setup["after"]
     for link in links:
         if (not isinstance(link, dict) or not isinstance(link.get("shot"), str)
@@ -98,6 +102,7 @@ def build_plan(directory, project, episode, state):
     previews = state.get("role_workflows", {}).get(episode.get("episode_id"), {}).get("previs", {})
     by_key = {core.shot_key(s): s for s in shots}
     links = {key: dependencies(s) for key, s in by_key.items()}
+    continuity.validate_groups(directory, episode)
     graph = {key: [link["shot"] for link in deps if link["shot"] in by_key] for key, deps in links.items()}
     try:
         order = list(TopologicalSorter(graph).static_order())

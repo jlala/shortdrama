@@ -1357,6 +1357,9 @@ def execute_step(command, directory, project, state, shot):
 
 
 def execute_batch(command, directory, project, episode, state):
+    if command in ("quote", "run"):
+        from shortdrama.core import continuity
+        continuity.validate_groups(directory, episode)
     results = []
     for shot in batch_shots(episode):
         key = shot_key(shot)
@@ -1444,6 +1447,9 @@ def main(argv=None):
                     if args.command == "select":
                         result = select_result(directory, state, shot, args.note)
                     else:
+                        if args.command in ("quote", "run"):
+                            from shortdrama.core import continuity
+                            continuity.validate_groups(directory, episode)
                         result = execute_step(args.command, directory, project, state, shot)
                 print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0

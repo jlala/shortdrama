@@ -84,6 +84,30 @@ class PipelineTests(unittest.TestCase):
         del self.shots[0]["schedule"]
         self.assertNotIn("A@v01", pipe.build_plan(self.root, self.project, self.ep, self.state)["ready"])
 
+    def test_continuity_group_requires_prior_frame_or_state_link(self):
+        (self.root / "plate.png").write_bytes(b"empty plate")
+        snapshot = {"schema_version": "1", "group": "SC02-wall", "stage": "wall",
+                    "empty_plate": {"asset": "wall@v01", "file": "plate.png", "sha256": core.sha256(self.root / "plate.png")},
+                    "wardrobe": "day", "time_of_day": "afternoon",
+                    "start": {"characters": {"actor_a": {"x": 0.0, "y": 0.0, "yaw_deg": 0}}, "props": {},
+                              "camera": {"position": [0.0, -4.0, 1.4], "target": [0.0, 0.0, 1.4], "lens_mm": 32}},
+                    "end": {"characters": {"actor_a": {"x": 0.0, "y": 0.0, "yaw_deg": 0}}, "props": {},
+                            "camera": {"position": [0.0, -4.0, 1.4], "target": [0.0, 0.0, 1.4], "lens_mm": 32}}}
+        media.write_json(self.root / "stage.json", snapshot)
+        for shot in self.shots[:2]:
+            shot["schedule"].update(group="SC02-wall", stage_snapshot="stage.json")
+        pipe.build_plan(self.root, self.project, self.ep, self.state)
+        self.shots[2]["schedule"].update(group="SC02-wall", stage_snapshot="stage.json")
+        self.shots[2]["schedule"]["after"] = []
+        with self.assertRaisesRegex(core.WorkflowError, "Continuity group SC02-wall"):
+            pipe.build_plan(self.root, self.project, self.ep, self.state)
+        self.shots[2]["schedule"]["after"] = [{"shot": "B@v01", "kind": "frame", "check": "tail"}]
+        self.assertEqual(["A@v01", "B@v01", "C@v01"],
+                         [item["shot"] for item in pipe.build_plan(self.root, self.project, self.ep, self.state)["items"]])
+        self.shots[1]["schedule"]["group"] = "  "
+        with self.assertRaisesRegex(core.WorkflowError, "schedule.group"):
+            pipe.build_plan(self.root, self.project, self.ep, self.state)
+
     def test_plan_checks_canvas_and_exact_final_handoff_without_writing_state(self):
         video = self.root / "final.mp4"
         video.write_bytes(b"test final")

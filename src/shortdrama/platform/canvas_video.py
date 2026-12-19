@@ -2,6 +2,7 @@
 import copy
 import re
 
+from shortdrama.core import continuity
 from shortdrama.core import production as media
 from shortdrama.core import workflow as core
 from shortdrama.platform import canvas_assets as art
@@ -262,6 +263,7 @@ def prepare_quotes(directory, project, episode, state, plan, force):
     camera = flow.get("accepted", {}).get("cinematographer")
     if not camera or not enabled(directory, project):
         raise Error("Video-node sync requires confirmed cinematography on a short-drama canvas")
+    continuity.validate_groups(directory, episode)
     todo = [i for i in plan["items"] if i["status"] == "prepare_node" or (force and i["status"] == "ready")]
     registry = state.setdefault("video_nodes", {})
     quotes = {i["shot"]: {field: registry[i["shot"]][field] for field in ("node_id", "quote_credits", "quoted_at", "receipt")}
