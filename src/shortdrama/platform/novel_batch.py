@@ -7,7 +7,6 @@ import subprocess
 import tempfile
 import uuid
 
-from shortdrama.core import continuity
 from shortdrama.core import production as media
 from shortdrama.core import workflow as core
 
@@ -281,28 +280,13 @@ def submit(directory, project, state, shots, identities, prepared=None, *, episo
         raise Error("Account balance insufficient")
     core.check_budget(project, state, shots[0], total)
     if prepared is not None:
-        # Node preparation and pricing can outlast an authorization change in project.json.
-        # Check the live grant again before reserving or invoking the paid operation.
-        latest = core.read_json(directory / "project.json")
-        if latest.get("project_id") != project["project_id"] or latest.get("generator") not in (None, "jimeng-novel"):
-            raise Error("Project or generator changed during video preparation")
-        if (latest.get("canvas_project_id") not in (None, project_id)
-                or latest.get("team_id") not in (None, team_id) or latest.get("asset_sync") == "local"):
-            raise Error("Canvas binding changed before submission")
-        if not isinstance(latest.get("generation_authorization"), dict):
-            raise Error("No explicit generation authorization at submission")
         for shot in shots:
             verify_previs(core.shot_key(shot), prepared[core.shot_key(shot)])
-            core.check_budget(latest, state, shot, total)
-        project = latest
-    if any(continuity.requires_recheck(s) for s in shots):
-        sheet = core.episode_path(directory, episode_id)
-        if not sheet.is_file():
-            sheet = directory / "shots.json"
-        episode = core.read_json(sheet)
-        if episode.get("episode_id") != episode_id:
-            raise Error("Episode changed during quotation")
-        core.check_targets(directory, project, episode, state, shots, identities)
+    for node, shot in zip(nodes, shots):
+        if core.snapshot(directory, shot, short_drama=True) != inputs[node]:
+            raise Error("Reference changed during quotation")
+    core.recheck_submission(directory, project, state, shots, total, episode_id=episode_id,
+                            identities=identities, prepared=prepared is not None)
     flags = [arg for node in nodes for arg in ("--node-id", node)]
     batch_id = str(uuid.uuid4())
     keys = []

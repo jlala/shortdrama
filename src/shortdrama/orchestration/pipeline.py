@@ -1385,7 +1385,7 @@ def main(argv=None):
                                          pkg.get("episode_id") == episode.get("episode_id")), None)
                             if base is None:
                                 raise Error("Unknown base review package; assemble and use its manifest hash")
-                            _, rough = finecut.sources(episode, state, base)
+                            _, rough = finecut.sources(episode, state, base, directory)
                             size = "{width}x{height}".format(**rough["video"])
                         result = assemble(directory, project, episode, state, size or "720x1280")
                         if args.timeline:

@@ -84,6 +84,22 @@ class VideoNodeTests(CanvasFixture):
         with self.assertRaisesRegex(core.WorkflowError, "asset version"):
             novel_batch.verify_previs(self.key, record)
 
+    def test_migration_keeps_preview_signed_and_detects_later_change(self):
+        from tempfile import TemporaryDirectory
+        from shortdrama.orchestration import migration, scheduling
+        self.accept()
+        with TemporaryDirectory() as tmp:
+            dest = Path(tmp).resolve() / "copy"
+            migration.migrate(self.root, dest, False)
+            project, episode = core.load_inputs(dest, "E01")
+            state = core.load_state(dest, project)
+            self.assertFalse(project["generation_authorization"]["approved"])
+            def stage():
+                return scheduling.build_plan(dest, project, episode, state)["items"][0]["status"]
+            self.assertEqual(stage(), "ready")
+            (dest / "red.png").write_bytes(b"replacement")
+            self.assertNotEqual(stage(), "ready")
+
     def test_resource_only_reference_reaches_submission_and_local_selection(self):
         aid = self.shot["asset_ids"][0]
         rid = self.mapping["assets"][aid][0]["resource_id"]

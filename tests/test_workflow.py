@@ -98,6 +98,8 @@ class WorkflowTests(unittest.TestCase):
         self.project["canvas_project_id"] = record["project_id"]
         self.project["generation_authorization"] = {"approved": True, "credit_cap": "10",
             "scope": [workflow.shot_key(shot)], "approval_ref": "test-user-approval"}
+        self.shots["shots"] = [shot]
+        self.write_inputs()
         return shot, state, record
 
     def test_uncertain_submission_saves_id_and_cannot_run_again(self):
@@ -137,6 +139,22 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual((persisted["phase"], persisted["submit_id"], persisted["reserved_credits"]),
                          ("needs_check", original_id, "3"))
         self.assertNotIn("ephemeral-test-token", state_file.read_text())
+
+    def test_revocation_during_confirmation_prevents_run(self):
+        shot, state, record = self.saved_run()
+        def revoke(directory, args):
+            self.assertEqual(args[:2], ["node", "confirm"])
+            config = copy.deepcopy(self.project)
+            config["generation_authorization"]["approved"] = False
+            (directory / "project.json").write_text(json.dumps(config))
+            return {"creditConfirmationToken": "mock", "creditCeiling": 3}
+        with patch.object(workflow, "quote_shot", return_value=record), patch.object(
+                workflow, "call_cli", side_effect=revoke) as provider:
+            with self.assertRaisesRegex(workflow.WorkflowError, "authorization"):
+                workflow.run_shot(self.directory, self.project, state, shot)
+        provider.assert_called_once()
+        self.assertNotIn("submit_id", record)
+        self.assertIsNone(record["reserved_credits"])
 
     def test_missing_authorization_causes_no_cli_calls(self):
         shot, state, record = self.saved_run()
@@ -689,6 +707,7 @@ class KlingWorkflowTests(unittest.TestCase):
 
     def test_omni_submission_binds_elements_and_bills_input_video(self):
         shot = self.omni_shot()
+        (self.directory / "shots.json").write_text(json.dumps({**workflow.read_json(self.directory / "shots.json"), "shots": [shot]}))
         self.create_element({"element_list": {"elements": []}, "element_create": {"id": "123"},
                              "element_get": {"id": "123", "resource": {"cover": "https://x.invalid/c"}}})
         workflow.kling_save(self.directory, self.state, shot)
@@ -934,6 +953,7 @@ class JimengWorkflowTests(unittest.TestCase):
         with patch("shortdrama.core.workflow.call_jimeng", side_effect=response), self.assertRaisesRegex(workflow.WorkflowError, "80"):
             workflow.jimeng_run(self.directory, self.project, self.state, self.shot)
         del self.state["operations"]["E01-SC01-SH001@v01"]
+        (self.directory / "project.json").write_text(json.dumps(self.project))
         with patch("shortdrama.core.workflow.call_jimeng", side_effect=response):
             record = workflow.jimeng_run(self.directory, self.project, self.state, self.shot)
         self.assertEqual((record["balance_before"], record["balance_source"]), ("200", "user_checked"))

@@ -25,6 +25,8 @@ description: 把 shortdrama 导演台本和定稿视觉资产落实为项目镜�
 
 按[视频送拍检查](../../../docs/workflow/ai-short-drama-workflow.md#首尾帧接续与试拍)逐项对照整段出镜内容。首帧缺少后续可见的角色、道具或空间依据时，禁止单首帧送拍。先附定稿图制作可辨认的目标帧，必要时拆段。把实际送入模型的参考与仅供核版的美术来源分列，回读节点后逐项核实。
 
+工单 `inputs.production_policy.version` 为 `"3"` 时，每镜在 `cast.initial` 和 `cast.visible` 分别列出首帧及整镜可辨角色的版本键，覆盖配角、短暂入画和遮挡后出现者。无人镜头两个列表均为空。按原工单的规范续作，不改写已签收镜头。
+
 单人首帧转多人时，首尾帧之外至少制作两张独立中间帧，分别表现新增角色首次可辨、多人稳定同框。每张实际附上适用的定稿三视图、机位空景与道具依据，接续加实帧。分批入画、遮挡和交接按需加帧。单镜多参考送拍按[执行规格](../../../docs/workflow/workflow-execution-spec.md#入画与换机位)登记 `previs.entrance`，按顺序登记 `previs.poses`，交代各帧如何实际绑定或作为拆段端帧。
 
 交可由 `shortdrama pipeline` 读取的本集镜头表 JSON，沿用 `schema_version`、`project_id`、`episode_id`、`shots` 和 `edit_order`。已有镜头表可复用；新集可用 `prepare` 的草稿。按实际顺序选择 `shot_id@revision`。逐镜填用途、景别、表演与运镜、图像提示、视频请求、计划剪入秒数和可观察的 `acceptance`。在 `asset_ids` 中列本镜实际采用的美术版本键，并在 `references` 中绑定生产所用文件或已选平台资源。

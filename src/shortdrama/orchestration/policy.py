@@ -7,9 +7,9 @@ LEGACY = {"version": "1", "visual": "legacy"}
 def normalize(value):
     if value is None or value == LEGACY:
         return LEGACY.copy()
-    if (not isinstance(value, dict) or value.get("version") != "2"
+    if (not isinstance(value, dict) or value.get("version") not in ("2", "3")
             or value.get("visual") not in ("2d", "3d") or set(value) != {"version", "visual"}):
-        raise core.WorkflowError("Expected production_policy version 2 and visual 2d or 3d")
+        raise core.WorkflowError("Expected production_policy version 2 or 3 and visual 2d or 3d")
     return dict(value)
 
 

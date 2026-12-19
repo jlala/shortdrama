@@ -96,6 +96,19 @@ class ProjectMaintenanceTests(unittest.TestCase):
             migration.migrate(self.root, self.dest, False)
         self.assertFalse(self.dest.exists())
 
+    def test_hidden_relative_reference_prevents_incomplete_copy(self):
+        hidden = self.root / ".local/t.png"
+        hidden.parent.mkdir()
+        hidden.write_bytes(b"image")
+        media.write_json(self.root / "shots.json", {"shots": [{"references": [
+            {"file": ".local/t.png"}, {"file": "../outside.png"}]}]})
+        report = migration.migrate(self.root, self.dest, True)
+        self.assertEqual(report["excluded_paths"], [".local/t.png"])
+        self.assertEqual(report["external_paths"], ["../outside.png"])
+        with self.assertRaisesRegex(core.WorkflowError, "excluded"):
+            migration.migrate(self.root, self.dest, False)
+        self.assertFalse(self.dest.exists())
+
     def test_rules_bound_at_start_and_legacy_unchanged(self):
         rules = {"version": "2", "visual": "2d"}
         self.project["production_policy"] = rules

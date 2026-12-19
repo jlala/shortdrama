@@ -32,10 +32,11 @@ def path_warnings(root, documents):
     external, omitted = set(), set()
 
     def inspect(value, field):
-        if not value.startswith("/") or "\n" in value:
+        if not value or "\n" in value or "://" in value:
             return value
-        path = Path(value)
-        if not path.is_relative_to(root) or ".." in path.parts:
+        # Resolve against the project, without traversing external paths or symlinks.
+        path = Path(os.path.abspath(root / value))
+        if not path.is_relative_to(root):
             external.add(value)
         elif any(part.startswith(".") or part == "__pycache__" for part in path.relative_to(root).parts):
             omitted.add(value)

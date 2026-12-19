@@ -331,7 +331,7 @@ def task(directory, project, state, ep, repair=None, *, shot_rework=None):
         packet["review_package"] = flow["delivery"]
     if role == "film-editor" and repair is None:
         _, sheet = core.load_inputs(directory, ep)
-        packet["edit_sources"], _ = finecut.sources(sheet, state, flow["delivery"])
+        packet["edit_sources"], _ = finecut.sources(sheet, state, flow["delivery"], directory)
         packet["output"] = "交含 base_manifest_sha256、timeline（逐段音画来源和范围）、edit_notes 的精剪 JSON，或提交已有候选。"
         if state.get("edit_tracks", {}).get(ep):
             packet["task_id"] = digest([token, packet["edit_sources"]])

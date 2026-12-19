@@ -509,11 +509,13 @@ def run_shot(directory, project, state, shot):
     check_budget(project, state, shot, record.get("quote_credits"))
     record = quote_shot(directory, state, shot)
     ceiling = check_budget(project, state, shot, record["quote_credits"])
+    recheck_single(directory, project, state, shot, record, ceiling)
     approval = call_cli(directory, ["node", "confirm", "--project-id", record["project_id"],
         "--node-id", record["node_id"], "--credit-ceiling", str(int(ceiling))])
     token = approval.get("creditConfirmationToken")
     if not isinstance(token, str) or not token or credits(approval.get("creditCeiling")) != ceiling:
         raise WorkflowError("No valid confirmation for the exact credit ceiling")
+    recheck_single(directory, project, state, shot, record, ceiling)
     record.update(phase="submitting", submit_id=str(uuid.uuid4()), reserved_credits=str(ceiling),
                   authorization_ref=project["generation_authorization"]["approval_ref"])
     write_state(directory, state)
@@ -973,6 +975,7 @@ def kling_run(directory, project, state, shot):
     available = kling_available_credits()
     if available < amount:
         raise WorkflowError("Kling account has {} paid credits; estimate needs {}".format(available, amount))
+    recheck_single(directory, project, state, shot, record, amount)
     record.update(phase="submitting", submit_id=str(uuid.uuid4()), reserved_credits=str(amount),
                   quote_credits=str(amount), authorization_ref=project["generation_authorization"]["approval_ref"],
                   bound_elements=bound, input_seconds=input_seconds, submitted_at=timestamp())
@@ -1242,6 +1245,7 @@ def jimeng_run(directory, project, state, shot):
     before, balance_source = jimeng_checked_balance(project, state)
     if before < amount:
         raise WorkflowError("Jimeng account has {} credits; estimate needs {}".format(before, amount))
+    recheck_single(directory, project, state, shot, record, amount)
     record.update(phase="submitting", submit_id=str(uuid.uuid4()), reserved_credits=str(amount),
                   quote_credits=str(amount), authorization_ref=project["generation_authorization"]["approval_ref"],
                   balance_before=str(before), balance_source=balance_source, submitted_at=timestamp())
@@ -1302,6 +1306,19 @@ def jimeng_resume(directory, state, shot):
                   sha256=sha256(files[0]), size=files[0].stat().st_size, watermark="unknown",
                   playback_review="pending")
     return audit_download(directory, state, record, fresh=True)
+
+
+def approved_selection(directory, state, shot, review, file_hash=None):
+    """Both ledger entries must identify the same still-present approved take."""
+    chosen = state["selected"].get(shot["shot_id"], {})
+    if (review.get("decision") != "approve" or chosen.get("revision") != shot["revision"]
+            or not review.get("sha256") or chosen.get("sha256") != review["sha256"]
+            or not all(isinstance(r.get("file"), str) and r["file"] for r in (chosen, review))):
+        return False
+    path = (directory / review["file"]).resolve()
+    if path != (directory / chosen["file"]).resolve() or not path.is_file():
+        return False
+    return (file_hash(review["file"]) if file_hash else sha256(path)) == review["sha256"]
 
 
 def register_selection(state, shot, result, *, reviewed=False):
@@ -1376,8 +1393,47 @@ def execute_step(command, directory, project, state, shot):
     return resume_shot(directory, state, shot)
 
 
+def recheck_submission(directory, project, state, shots, total, *, episode_id=None,
+                       identities=None, prepared=False):
+    """Fail closed after remote pricing and immediately before reserving a paid operation."""
+    named = episode_id if episode_id and episode_path(directory, episode_id).is_file() else None
+    latest, sheet = load_inputs(directory, named)
+    if episode_id and sheet.get("episode_id") != episode_id:
+        raise WorkflowError("Episode changed during quotation")
+    if latest.get("project_id") != project.get("project_id"):
+        raise WorkflowError("Project changed during quotation")
+    if prepared:
+        from shortdrama.platform import canvas_assets
+        binding = canvas_assets.target(directory, latest)
+        if (latest.get("generator") not in (None, "jimeng-novel") or not binding
+                or binding.get("project_id") != project.get("canvas_project_id")
+                or binding.get("team_id") not in (None, project.get("team_id"))):
+            raise WorkflowError("Canvas binding changed before submission")
+    elif any(latest.get(k) != project.get(k) for k in ("generator", "canvas_project_id", "team_id", "asset_sync")):
+        raise WorkflowError("Generator or binding changed during quotation")
+    for shot in shots:
+        check_budget(latest, state, shot, total)
+        current = choose_shot(sheet, shot["shot_id"], shot["revision"])
+        if current != shot:
+            raise WorkflowError(shot_key(shot) + ": inputs changed during quotation")
+    if latest["generation_authorization"] != project["generation_authorization"]:
+        raise WorkflowError("Generation authorization changed during quotation")
+    check_targets(directory, latest, sheet, state, shots, identities)
+    if read_json(directory / "project.json") != latest:
+        raise WorkflowError("Project or authorization changed during final checks")
+
+
+def recheck_single(directory, project, state, shot, record, amount):
+    current_record(directory, state, shot)
+    identities = {shot_key(shot): record["schedule_inputs"]} if record.get("schedule_inputs") else None
+    recheck_submission(directory, project, state, [shot], amount, episode_id=record.get("episode_id"),
+                       identities=identities)
+
+
 def check_targets(directory, project, episode, state, targets, identities=None):
-    scheduled = [shot_key(s) for s in targets if "schedule" in s]
+    from shortdrama.orchestration import policy
+    enforce = policy.resolve(state, episode)["version"] == "3"
+    scheduled = [shot_key(s) for s in targets if enforce or "schedule" in s]
     if not scheduled:
         return
     from shortdrama.orchestration.scheduling import build_plan
@@ -1410,6 +1466,8 @@ def execute_batch(command, directory, project, episode, state):
                             "reason": "No platform task id; check the platform's task history"})
             continue
         try:
+            if command == "run" and episode.get("episode_id"):
+                record["episode_id"] = episode["episode_id"]
             result = execute_step(command, directory, project, state, shot)
         except WorkflowError as exc:
             raise WorkflowError("Batch stopped at {} after {} processed item(s): {}".format(key, len(results), exc))
@@ -1482,6 +1540,8 @@ def main(argv=None):
                     else:
                         if args.command in ("quote", "run"):
                             check_targets(directory, project, episode, state, [shot])
+                        if args.command == "run" and args.episode:
+                            state["operations"].get(shot_key(shot), {})["episode_id"] = args.episode
                         result = execute_step(args.command, directory, project, state, shot)
                 print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0

@@ -67,7 +67,6 @@ def build_plan(directory, project, episode, state):
         camera_id = camera.get("id")
         retained = camera.get("details", {}).get("retained_video_receipts", {})
     art_accepted = managed_video and "art-director" in state["role_workflows"][episode["episode_id"]]["accepted"]
-    visual = previs.views(directory, project, episode, state) if art_accepted else {}
     previews = state.get("role_workflows", {}).get(episode.get("episode_id"), {}).get("previs", {})
     by_key = {core.shot_key(s): s for s in shots}
     rules = policy.resolve(state, episode)
@@ -75,17 +74,43 @@ def build_plan(directory, project, episode, state):
     issues.update(policy.problems(shots, rules))
     # Invalid groups cannot be scheduled. Leave incoming edges from downstream
     # shots intact so that independent work remains visible and descendants wait.
-    links = {key: [] if key in issues else dependencies(shot) for key, shot in by_key.items()}
+    links = {}
+    for key, shot in by_key.items():
+        if key in issues:
+            links[key] = []
+            continue
+        try:
+            links[key] = dependencies(shot)
+            entrance.validate_cast(shot, mandatory=rules["version"] == "3")
+            final = (shot.get("schedule") or {}).get("from_final")
+            if final is not None and (
+                    not isinstance(final, dict) or final.get("kind") not in ("state", "frame")
+                    or not all(isinstance(final.get(k), str) and final[k].strip() for k in ("episode", "version", "check"))):
+                raise Error(key + ": from_final requires episode, version, kind and check")
+        except Error as exc:
+            issues[key] = str(exc)
+            links[key] = []
     graph = {key: [link["shot"] for link in deps if link["shot"] in by_key] for key, deps in links.items()}
-    try:
-        order = list(TopologicalSorter(graph).static_order())
-    except CycleError as exc:
-        raise Error("Cyclic shooting dependencies: " + " -> ".join(exc.args[1])) from None
+    while True:
+        try:
+            order = list(TopologicalSorter(graph).static_order())
+            break
+        except CycleError as exc:
+            cycle = exc.args[1]
+            for key in set(cycle):
+                issues[key] = "Cyclic shooting dependencies: " + " -> ".join(cycle)
+                links[key] = []
+                graph[key] = []
+    # Keep broken rows out of downstream graph consumers without mutating the signed sheet.
+    safe_shots = [dict(s, schedule={"assets_ready": False, "after": []}) if core.shot_key(s) in issues else s
+                  for s in shots]
+    safe_episode = dict(episode, shots=safe_shots)
+    visual = previs.views(directory, project, safe_episode, state) if art_accepted else {}
     items = {}
-    handoff_reviews = handoffs.stale_shots(directory, state, episode)
+    handoff_reviews = handoffs.stale_shots(directory, state, safe_episode)
     checks = {}
     if state.get("handoff_checks", {}).get(episode.get("episode_id")):
-        for row in handoffs.stale_shots(directory, state, episode, include_confirmed=True):
+        for row in handoffs.stale_shots(directory, state, safe_episode, include_confirmed=True):
             checks[row["shot"]] = [r for r in row["references"] if r["confirmed"]]
     impact = {r["shot"]:r for r in handoff_reviews}
     node_revisions = []
@@ -120,9 +145,6 @@ def build_plan(directory, project, episode, state):
             needs.append("本镜素材待审")
         final = setup.get("from_final") if setup else None
         if final is not None:
-            if (not isinstance(final, dict) or final.get("kind") not in ("state", "frame")
-                    or not all(isinstance(final.get(k), str) and final[k].strip() for k in ("episode", "version", "check"))):
-                raise Error(key + ": from_final requires episode, version, kind and check")
             ep, version = final["episode"], final["version"]
             base = state.get("finals", {}).get(ep, {}).get(version)
             checked = any(r["episode"] == ep and r["old_version"] == version for r in checks.get(key, []))
@@ -186,9 +208,7 @@ def build_plan(directory, project, episode, state):
         elif needs:
             status = "waiting" if setup is not None else "unplanned"
         elif review:
-            chosen = state["selected"].get(shot["shot_id"], {})
-            valid = (review["inputs"] == identity and chosen.get("revision") == shot["revision"]
-                     and chosen.get("sha256") == review["sha256"] and file_hash(review["file"]) == review["sha256"]
+            valid = (review["inputs"] == identity and core.approved_selection(directory, state, shot, review, file_hash)
                      and file_hash(review["tail"]) == review["tail_sha256"])
             proof = review.get("scene_check")
             if proof:
@@ -247,7 +267,7 @@ def build_plan(directory, project, episode, state):
                     needs.append(reason)
                     node_revisions.append({"owner": "cinematographer", "location": key, "issue": reason,
                                            "node": video["key"], "fix": "保留原节点，提交新版分镜并重新预演"})
-                elif (visual_stage := previs.stage(previews.get(key, {}), visual[key])) != "approved":
+                elif (visual_stage := previs.stage(previews.get(key, {}), visual[key], directory)) != "approved":
                     status = visual_stage
                     entry = previews.get(key, {})
                     needs.extend(entry.get("material", {}).get("issues", []))
@@ -278,6 +298,6 @@ def build_plan(directory, project, episode, state):
             storyboard_issues.setdefault(key, str(exc))
     return {"production_policy": rules, "project_id": project["project_id"], "episode_id": episode.get("episode_id"), "storyboard_issues": storyboard_issues,
             "handoff_reviews":handoff_reviews,
-            "shot_rework": roles.rejected_shots(shots, state, episode.get("episode_id"), node_revisions),
+            "shot_rework": roles.rejected_shots(safe_shots, state, episode.get("episode_id"), node_revisions),
             "episode_target_seconds": project.get("episode_target_seconds"), "items": [items[key] for key in by_key],
             "ready": [key for key in by_key if items[key]["status"] == "ready"]}

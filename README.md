@@ -18,6 +18,8 @@ python3 -m shortdrama pipeline --project-dir projects/demo-work --episode E01 su
 
 `summary` 从镜头表和台账即时生成，只读、不连接平台。JSON 列出新旧镜头、在剪状态、候选来源、审片、轨道回执编号和各版成片。历史审片通过仅说明该版本曾通过，当前进度以在剪镜头重新核对的结果为准。没有镜头表的归档集单独列出锁版。常规 `--brief-output` 有排拍结果时也附进度统计。
 
+新开集可在项目配置中设置 `"production_policy": {"version": "3", "visual": "2d"}`，启用逐镜出场名单和单人转多人检查。制作三维视频时选择 `3d`。分集继承开工时的规范，原有 v1、v2 工单和锁版不自动升级。详见[出场名单与接续](docs/workflow/workflow-execution-spec.md#入画与换机位)。
+
 ### 创建可迁移副本
 
 ```bash

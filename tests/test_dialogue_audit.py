@@ -1,12 +1,10 @@
 import copy
-import json
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
 
 from shortdrama.media import dialogue_audit as audit
-from shortdrama.core import production as media
 from shortdrama.core import workflow as core
 
 
@@ -25,7 +23,7 @@ class DialogueComparisonTests(unittest.TestCase):
     def test_script_is_the_reference_and_missing_lines_have_only_a_listen_window(self):
         spec = self.spec("## [2] 门口\n出场：林青、陈伯\n△ 关门。\n**林青**　陈伯进门。等等！\n"
                          "陈伯：你来了。\n分镜节拍：1 关门\n## 改编依据\n林青：不是台词。")
-        self.assertEqual([l["text"] for l in spec["lines"]],["陈伯进门。","等等！","你来了。"])
+        self.assertEqual([line["text"] for line in spec["lines"]],["陈伯进门。","等等！","你来了。"])
         words = self.segments([(1,2,"陈博进门"),(4,5,"你来啦")])
         cues,rows = audit.compare(spec,words,6000,[0,6000])
         self.assertEqual([c["start_ms"] for c in cues],[1000,4000])

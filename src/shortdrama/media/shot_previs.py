@@ -4,7 +4,7 @@ import os
 import tempfile
 from pathlib import Path
 
-from shortdrama.core import production as media
+from shortdrama.core import portable, production as media
 from shortdrama.core import workflow as core
 from shortdrama.orchestration import role_flow as roles
 from shortdrama.media import scene_audit
@@ -23,7 +23,7 @@ def inputs(directory, shot, state, assets, supplement):
     if not isinstance(spec, dict):
         raise Error(key + ": previs must be an object")
     spec = dict(spec)
-    if supplement and supplement["shot_design"] == roles.digest(shot):
+    if supplement and supplement["shot_design"] == roles.digest(portable.identity(directory, shot)):
         revised = supplement["spec"]
         if "poses" in revised and "gif" not in revised:
             spec.pop("gif", None)
@@ -75,6 +75,7 @@ def inputs(directory, shot, state, assets, supplement):
     still = local(spec.get("still"))
     extra = {}
     try:
+        entrance.validate_cast(shot, assets=art)
         if entrance.required(spec, art):
             if (not all(art.values()) or not any(rows[0].get("type") == "scene" for rows in art.values())
                     or any(art[aid][0].get("type") != "role" for aid in spec["entrance"]["visible"])):
@@ -101,7 +102,7 @@ def inputs(directory, shot, state, assets, supplement):
         motion = motion or "检查新增人物首次可辨和稳定同框的姿态"
     if motion and not gif and not extra and len({p["sha256"] for p in pose_files if p}) < 3:
         issues.append("按动作疑点补起势、中间姿态和落点，或交已制作的动态 GIF")
-    return {**extra, "shot": key, "design": roles.digest(shot), "assets": art, "still": still, "still_source": still_source,
+    return {**extra, "shot": key, "design": roles.digest(portable.identity(directory, shot)), "assets": art, "still": still, "still_source": still_source,
             "poses": pose_files, "gif": gif, "motion_check": motion, "endpoints": endpoints, "references": references,
             "seconds": shot["planned_edit_seconds"], "issues": issues}
 
@@ -156,7 +157,7 @@ def motion_file(folder, view):
             sequence = "".join(f"[p{i}]" for i in range(len(poses)))
             filters.append(sequence + f"concat=n={len(poses)}:v=1:a=0[out]")
             media.execute(args + ["-filter_complex", ";".join(filters), "-map", "[out]", "-loop", "0", str(path)])
-        result = cached_media(folder, roles.digest([poses, frames, 20]), ".gif", render)
+        result = cached_media(folder, roles.digest(portable.identity(folder, [poses, frames, 20])), ".gif", render)
     else:
         return None
     info = media.inspect_media(result["file"], "video", decode=True, count_frames=True)
@@ -235,7 +236,7 @@ def prepare(directory, project, episode, state):
             tile = None
             if still:
                 try:
-                    tile = cached_media(folder / "tiles", roles.digest([key, still]), ".png",
+                    tile = cached_media(folder / "tiles", roles.digest(portable.identity(directory, [key, still])), ".png",
                                         lambda path: labeled_tile(key, still, path))
                 except Error as exc:
                     tile_errors[key] = str(exc)
@@ -246,7 +247,7 @@ def prepare(directory, project, episode, state):
         def render_board(path):
             paths = [t["file"] if t else None for t in tiles]
             media.review_grid(paths + [None] * (capacity - len(page)), 3 if capacity == 9 else 6, path)
-        board = cached_media(folder / "boards", roles.digest([capacity, page, tiles]), ".png", render_board)
+        board = cached_media(folder / "boards", roles.digest(portable.identity(directory, [capacity, page, tiles])), ".png", render_board)
         boards.append(dict(board, shots=page, capacity=capacity))
         for pos, key in enumerate(page, 1):
             view = all_views[key]
@@ -254,7 +255,7 @@ def prepare(directory, project, episode, state):
                 continue
             entry = entries.setdefault(key, {})
             # Input hashes drive refresh even when a path is edited in place.
-            basis = roles.digest(view)
+            basis = roles.digest(portable.identity(directory, view))
             previous = entry.get("material", {})
             if (previous.get("basis") == basis and previous["board"] == board and
                     (not previous.get("motion") or intact(previous["motion"]))):
@@ -299,9 +300,10 @@ def scene_material(view):
     return plates, images
 
 
-def stage(entry, view):
+def stage(entry, view, directory=None):
     material = entry.get("material", {})
-    if material.get("basis") != roles.digest(view) or not intact(material.get("board")):
+    basis = roles.digest(portable.identity(directory, view) if directory else view)
+    if material.get("basis") != basis or not intact(material.get("board")):
         return "prepare_previs"
     if material.get("motion") and not intact(material["motion"]):
         return "prepare_previs"
@@ -346,7 +348,7 @@ def motion_board(directory, ep, shot, material, state):
     sources = [{"label": label, "file": ref["file"], "sha256": ref["sha256"]} for label, ref in panels]
     files = [media.verified(ref) for ref in sources]
     folder = directory / "role-work" / ep / "previs" / "motion-boards"
-    board = cached_media(folder, roles.digest(sources), ".png", lambda p: media.review_grid(files, min(3,len(files)), p))
+    board = cached_media(folder, roles.digest(portable.identity(directory, sources)), ".png", lambda p: media.review_grid(files, min(3,len(files)), p))
     return {"image":board, "cells":sources, "check":view["motion_check"], "motion":material.get("motion")}
 
 
@@ -434,7 +436,7 @@ def submit(directory, state, job, data, note):
         assets = mat["view"]["assets"]
         supplement = {"shot_design": mat["view"]["design"], "spec": updated}
         view = inputs(directory, job["shot_design"], state, assets, supplement)
-        if view["issues"] or roles.digest(view) == mat["basis"]:
+        if view["issues"] or roles.digest(portable.identity(directory, view)) == mat["basis"]:
             raise Error("Revise the shot material: " + ", ".join(view["issues"] or ["same material as before"]))
         for ref in [view["still"], *view["poses"]]:
             if ref:

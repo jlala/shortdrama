@@ -79,8 +79,10 @@ class PipelineTests(unittest.TestCase):
         self.assertIn("A@old", pipe.build_plan(self.root, self.project, self.ep, self.state)["items"][0]["reasons"][0])
         self.shots[1]["schedule"]["after"][0]["shot"] = "A@v01"
         self.shots[0]["schedule"]["after"] = [{"shot": "B@v01", "kind": "frame", "check": "pose"}]
-        with self.assertRaisesRegex(core.WorkflowError, "Cyclic"):
-            pipe.build_plan(self.root, self.project, self.ep, self.state)
+        cyclic = pipe.build_plan(self.root, self.project, self.ep, self.state)
+        self.assertEqual(cyclic["ready"], ["C@v01"])
+        for key in ("A@v01", "B@v01"):
+            self.assertIn("Cyclic", cyclic["storyboard_issues"][key])
         del self.shots[0]["schedule"]
         self.assertNotIn("A@v01", pipe.build_plan(self.root, self.project, self.ep, self.state)["ready"])
 
@@ -223,6 +225,84 @@ class PipelineTests(unittest.TestCase):
         with patch("shortdrama.platform.novel_batch.invoke", return_value=page([],True)), self.assertRaisesRegex(core.WorkflowError, "cursor"):
             novel_batch.audit_credits(self.root, self.state, key)
         self.assertEqual((self.root / "state.json").read_bytes(), saved)
+
+    def test_direct_batch_rechecks_after_pricing(self):
+        from shortdrama.orchestration import pipeline
+        for change in ("revoke", "scope", "cap", "prompt", "reference", "canvas"):
+            with self.subTest(change=change):
+                self.calls.clear()
+                ref = self.root / "frame.png"
+                ref.write_bytes(b"first")
+                self.shots[0]["references"] = [{"file": ref.name, "novel_resource_id": "12"}]
+                self.shots[0]["video_request"]["references"] = [{"ref": "resource:12", "usage": "firstFrame"}]
+                self.save()
+
+                def during_quote(*args, **kwargs):
+                    reply = self.platform(*args, **kwargs)
+                    if args[3][:2] == ["credit", "estimate"]:
+                        config, sheet = copy.deepcopy((self.project, self.ep))
+                        auth = config["generation_authorization"]
+                        if change == "revoke":
+                            auth["approved"] = False
+                        elif change == "scope":
+                            auth["scope"] = ["A@v01"]
+                        elif change == "cap":
+                            auth["credit_cap"] = 7
+                        elif change == "canvas":
+                            config["canvas_project_id"] = "456"
+                        elif change == "reference":
+                            ref.write_bytes(b"changed")
+                        else:
+                            sheet["shots"][0]["video_request"]["prompt"] = "changed"
+                        media.write_json(self.root / "project.json", config)
+                        media.write_json(self.root / "shots.json", sheet)
+                    return reply
+
+                with patch("shortdrama.platform.novel_batch.call", side_effect=during_quote):
+                    with self.assertRaises(core.WorkflowError):
+                        pipeline.dispatch(self.root, self.project, self.ep, self.state, 2)
+                self.assertTrue(any(c == "credit estimate" for c, _ in self.calls))
+                self.assertFalse(any(c == "node run" for c, _ in self.calls))
+                self.assertFalse(self.state["operations"])
+                self.assertFalse(core.load_state(self.root, self.project)["operations"])
+
+    def test_missing_selection_blocks_only_descendants(self):
+        path = self.root / "review.mp4"
+        path.write_bytes(b"reviewed")
+        ref = {"file": str(path), "sha256": core.sha256(path), "revision": "v01"}
+        identity = self.cli("plan")["items"][0]["inputs"]
+        self.state["selected"]["A"] = dict(ref, file="missing.mp4")
+        self.state["reviews"] = {"A@v01": dict(ref, decision="approve", id="ok", inputs=identity,
+                                              tail=str(path), tail_sha256=ref["sha256"])}
+        plan = pipe.build_plan(self.root, self.project, self.ep, self.state)
+        self.assertEqual([r["status"] for r in plan["items"]], ["recheck", "waiting", "ready"])
+        self.state["selected"]["A"]["file"] = "review.mp4"
+        self.assertIn("B@v01", pipe.build_plan(self.root, self.project, self.ep, self.state)["ready"])
+
+    def test_invalid_dependency_is_local(self):
+        self.shots[1]["schedule"]["after"][0]["cut"] = "continuous"
+        self.shots.append(dict(self.shots[0], shot_id="D", schedule={"after": [
+            {"shot": "B@v01", "kind": "state", "check": "pose"}], "assets_ready": True}))
+        plan = pipe.build_plan(self.root, self.project, self.ep, self.state)
+        self.assertIn("inconsistent cut", plan["storyboard_issues"]["B@v01"])
+        self.assertEqual(plan["ready"], ["A@v01", "C@v01"])
+        self.assertEqual(plan["items"][3]["status"], "waiting")
+
+    def test_declared_cast_and_legacy(self):
+        self.ep["production_policy"] = {"version": "3", "visual": "2d"}
+        self.shots[2]["cast"] = {"initial": [], "visible": []}
+        a = self.shots[0]
+        a.update(asset_ids=["a@1", "b@1"])
+        def plan():
+            return pipe.build_plan(self.root, self.project, self.ep, self.state)
+        self.assertEqual(plan()["ready"], ["C@v01"])
+        a["cast"] = {"initial": ["a@1"], "visible": ["a@1", "b@1"]}
+        self.assertIn("entrance", plan()["storyboard_issues"]["A@v01"])
+        a["cast"]["initial"].append("b@1")
+        self.assertIn("A@v01", plan()["ready"])
+        del a["cast"]
+        self.ep["production_policy"]["version"] = "2"
+        self.assertIn("A@v01", plan()["ready"])
 
     def test_batch_reserves_total_once_and_honors_scope_before_slot_limit(self):
         self.project["generation_authorization"]["scope"] = ["C@v01"]
@@ -456,6 +536,13 @@ class PipelineTests(unittest.TestCase):
         self.assertFalse(audit(False)[1])
         with self.assertRaisesRegex(core.WorkflowError, "replace an approved"):
             core.register_selection(state, self.shots[0], dict(ref, sha256="bad"))
+        for delay, duration in (("0", "0.1"), ("0.2", "1")):
+            short = self.root / ("audio-" + delay + ".mp4")
+            media.execute([ffmpeg, "-v", "error", "-i", str(video), "-itsoffset", delay, "-f", "lavfi", "-i",
+                           "sine=frequency=600:duration="+duration, "-map", "0:v", "-map", "1:a",
+                           "-c:v", "copy", str(short)])
+            with self.assertRaisesRegex(core.WorkflowError, "Decoded audio"):
+                finecut.review_track(self.root, state, self.ep, self.shots[0], "audio", 1, 22, "test", short)
         state["current_final"] = {"E01": "v01"}
         with self.assertRaisesRegex(core.WorkflowError, "unlocked"):
             recovery.adopt(self.root, state, self.ep, dry_run=False)

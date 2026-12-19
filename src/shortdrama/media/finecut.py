@@ -17,6 +17,31 @@ def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
+def check_sound_interval(path, start, end):
+    """Check contiguous decoded audio against the same presentation clock as the cut."""
+    first, last = media.frame_interval(media.frame_positions(path), start, end)
+    data = media.probe_json(path, "-select_streams", "a:0", "-show_entries",
+                            "format=start_time:stream=time_base,sample_rate:frame=best_effort_timestamp,nb_samples",
+                            timeout=600)
+    try:
+        stream = data["streams"][0]
+        tick = Fraction(stream["time_base"])
+        rate = int(stream["sample_rate"])
+        offset = Fraction(data["format"].get("start_time", "0"))
+        cursor = first
+        tolerance = max(tick, Fraction(1, rate))
+        for frame in data["frames"]:
+            at = int(frame["best_effort_timestamp"]) * tick - offset
+            if at > cursor + tolerance:
+                break
+            cursor = max(cursor, at + Fraction(int(frame["nb_samples"]), rate))
+            if cursor >= last - tolerance:
+                return
+    except (KeyError, IndexError, ValueError, TypeError, ZeroDivisionError) as exc:
+        raise Error("Cannot verify decoded audio timing") from exc
+    raise Error("Decoded audio does not cover the reviewed frame interval")
+
+
 def track_record(episode, shot, info, track, start, end, note):
     """A track receipt grants only the named half-open interval on these exact bytes."""
     core.identifier(episode.get("episode_id"), "episode")
@@ -25,6 +50,8 @@ def track_record(episode, shot, info, track, start, end, note):
     if (type(start) is not int or type(end) is not int or not 0 <= start < end <= info["video_frames"]
             or not info[track + "_codec"]):
         raise Error("Track or frame range is unavailable in this take")
+    if track == "audio":
+        check_sound_interval(Path(info["file"]), start, end)
     record = {"episode_id": episode["episode_id"], "shot": core.shot_key(shot), "tracks": [track],
               "file": info["file"], "sha256": info["sha256"], "frames": [start, end],
               "kind": "video", "note": note.strip()}
@@ -51,7 +78,7 @@ def review_track(directory, state, episode, shot, track, start, end, note, deriv
             raise Error("Only an unlocked audio repair may inherit approved pictures")
         shot_id = core.shot_key(shot)
         base = state.get("reviews", {}).get(shot_id, {})
-        if base.get("decision") != "approve" or not base["start_frame"] <= start < end <= base["end_frame"]:
+        if not core.approved_selection(directory, state, shot, base) or not base["start_frame"] <= start < end <= base["end_frame"]:
             raise Error("Audio repair requires a reviewed picture interval")
         path = source_path(directory, str(derivative))
         source = {"file": str(path), "sha256": core.sha256(path)}
@@ -87,7 +114,7 @@ def audio_clock(path):
         raise Error("Cannot establish the narration's sample clock: " + str(path)) from exc
 
 
-def sources(episode, state, delivery):
+def sources(episode, state, delivery, directory=Path(".")):
     root = Path(delivery["directory"])
     manifest = root / "manifest.json"
     media.verified({"file": str(manifest), "sha256": delivery["manifest_sha256"]})
@@ -107,11 +134,8 @@ def sources(episode, state, delivery):
             span = [review.get("start_frame"), review.get("end_frame")]
             if not review.get("file") or not review.get("sha256") or not frame_range(span):
                 raise Error(key + ": approved take is missing its file, SHA-256 or frame range")
-            if key in active:
-                selected = state["selected"].get(shot["shot_id"], {})
-                if (selected.get("revision"), selected.get("sha256"), selected.get("file")) != (
-                        shot["revision"], review.get("sha256"), review.get("file")):
-                    raise Error(key + ": selected video differs from the approved take")
+            if key in active and not core.approved_selection(directory, state, shot, review):
+                raise Error(key + ": selected video differs from the approved take or is missing")
             tracks = ["video"] if review.get("has_audio") is False else ["video", "audio"]
             bank[key] = {"shot": key, "kind": "video", "tracks": tracks,
                          "file": review["file"], "sha256": review["sha256"], "review_id": review["id"],
@@ -323,7 +347,7 @@ def external_picture_cuts(directory, episode, timeline, bank, fps, master, *, hi
 
 
 def audit_candidate(directory, episode, state, delivery, timeline_path, master, *, historical=False):
-    bank, rough = sources(episode, state, delivery)
+    bank, rough = sources(episode, state, delivery, directory)
     timeline = core.read_json(timeline_path)
     if (timeline.get("episode_id"), timeline.get("project_id")) != (episode["episode_id"], episode["project_id"]):
         raise Error("Timeline belongs to a different project or episode")
@@ -478,7 +502,7 @@ def render(directory, project, episode, state, delivery, edit):
             raise Error("Missing executable timeline: " + str(path))
         document = {"file": str(path), "sha256": core.sha256(path)}
         timeline = core.read_json(path)
-    bank, rough = sources(episode, state, delivery)
+    bank, rough = sources(episode, state, delivery, directory)
     cuts, used = plan(timeline, bank, rough)
     check_picture_plan(cuts, used, episode)
     if "sources" in edit and edit["sources"] != used:

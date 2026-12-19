@@ -60,7 +60,9 @@ class CrossEpisodeTests(unittest.TestCase):
         roles.submit(self.root,self.project,self.state,"E0006","screenwriter",writer["task_id"],"script.md","核过上集",pipeline.build_plan)
         director=roles.task(self.root,self.project,self.state,"E0006")
         sheet=self.sheet(old)
-        path=core.episode_path(self.root,"E0006");path.parent.mkdir(exist_ok=True);media.write_json(path,sheet)
+        path=core.episode_path(self.root,"E0006")
+        path.parent.mkdir(exist_ok=True)
+        media.write_json(path,sheet)
         new=self.pin("v02","blue")
         fresh=roles.task(self.root,self.project,self.state,"E0006")
         self.assertEqual(fresh["role"],"director")
@@ -99,8 +101,11 @@ class CrossEpisodeTests(unittest.TestCase):
         flow=self.state["role_workflows"]["E0006"]
         self.assertFalse(flow["history"])
         sheet=self.sheet(old)
-        copy_frame=self.root/"first.png";copy_frame.write_bytes(Path(old["tail"]).read_bytes())
-        shot=sheet["shots"][1];del shot["schedule"]["from_final"];shot["references"]=[{"file":copy_frame.name,"usage":"firstFrame"}]
+        copy_frame=self.root/"first.png"
+        copy_frame.write_bytes(Path(old["tail"]).read_bytes())
+        shot=sheet["shots"][1]
+        del shot["schedule"]["from_final"]
+        shot["references"]=[{"file":copy_frame.name,"usage":"firstFrame"}]
         evidence={"episode_id":"E0005","version":"v01","video_sha256":old["sha256"],
                   "ending_state":[{"name":"印","kind":"prop","state":"在案上","frame":23}]}
         with self.assertRaisesRegex(core.WorkflowError,"exact episode"):
