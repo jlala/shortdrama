@@ -15,7 +15,7 @@ from shortdrama.core import continuity
 from shortdrama.core import production as media
 from shortdrama.core import workflow as core
 from shortdrama.media import dialogue_audit as dialogue
-from shortdrama.media import finecut, scene_audit, shot_edits
+from shortdrama.media import entrance, finecut, scene_audit, shot_edits, visual_audit
 from shortdrama.media import shot_previs as previs
 from shortdrama.orchestration import episode_handoff as handoffs
 from shortdrama.orchestration import intake, recovery, review_queue
@@ -72,6 +72,15 @@ def dependencies(shot):
                 or link.get("kind") not in ("frame", "state")
                 or not isinstance(link.get("check"), str) or not link["check"].strip()):
             raise Error(core.shot_key(shot) + ": each dependency needs shot@revision, kind and check")
+        if "cut" in link:
+            cut = link["cut"]
+            if cut == "continuous" and link["kind"] == "frame" and "derivation" not in link:
+                continue
+            if cut == "reframe" and link["kind"] == "state" and isinstance(link.get("derivation"), dict):
+                continue
+            if cut == "scene_change" and link["kind"] == "state":
+                continue
+            raise Error(core.shot_key(shot) + ": inconsistent cut, dependency kind or derivation")
     return links
 
 
@@ -80,7 +89,7 @@ def matches_frame(shot, link, source_hash, file_hash):
     first = refs[0] if refs and isinstance(refs[0], dict) else {}
     actual = file_hash(first["file"]) if isinstance(first.get("file"), str) else None
     if actual and actual == source_hash:
-        return True
+        return link.get("cut") != "reframe"
     derived = link.get("derivation")
     return bool(actual and isinstance(derived, dict) and derived.get("source_sha256") == source_hash
                 and derived.get("file_sha256") == actual and isinstance(derived.get("note"), str)
@@ -175,9 +184,11 @@ def build_plan(directory, project, episode, state):
             prior = state["reviews"][link["shot"]]
             sources[link["shot"]] = prior["id"]
             same_group = setup and setup.get("group") and setup["group"] == by_key[link["shot"]]["schedule"].get("group")
-            if same_group:
+            if same_group and link.get("cut") == "scene_change":
+                needs.append("换场须另起镜组")
+            if same_group or link.get("cut") in ("continuous", "reframe"):
                 if link["kind"] == "state" and not matches_frame(shot, link, prior["tail_sha256"], file_hash):
-                    needs.append("组内换机位须绑定实际剪点或登记接续首帧来源 " + link["shot"])
+                    needs.append("换机位须绑定实际剪点或登记接续首帧来源 " + link["shot"])
                 if project.get("generator") == "jimeng-novel" or managed_video:
                     try:
                         canvas_video.check_continuation(shot, link, managed_video)
@@ -245,6 +256,11 @@ def build_plan(directory, project, episode, state):
                 needs.append("静帧镜头待导入本地图")
         else:
             generator = "jimeng-novel" if managed_video else project.get("generator", "dreamina")
+            if not managed_video:
+                try:
+                    entrance.check_local(directory, shot)
+                except Error as exc:
+                    needs.append(str(exc))
             request = shot["video_request"]
             required = {"dreamina": ("mode", "model", "prompt", "duration", "ratio", "resolution"),
                         "jimeng-novel": ("modelId", "prompt", "duration", "resolution"),
@@ -385,7 +401,8 @@ def review_shot(directory, project, episode, state, shot, decision, note, start,
     if decision == "approve":
         plates = scene_audit.references(directory, state, episode.get("episode_id"), shot)
         if plates:
-            evidence = scene_audit.inspect_range(directory, path, info["sha256"], plates, start, end)
+            mask = visual_audit.settings(shot).get("occlusion")
+            evidence = scene_audit.inspect_range(directory, path, info["sha256"], plates, start, end, occlusion=mask)
             if not isinstance(scene_note, str) or not scene_note.strip():
                 raise Error("Check the approved scene and retained tail f{} before approval; "
                             "provide --scene-note or revise: {}".format(end-1, evidence["board"]["file"]))
@@ -480,7 +497,7 @@ def dispatch(directory, project, episode, state, limit, *, prepare_nodes=True):
         key = core.shot_key(shot)
         state["operations"][key]["schedule_inputs"] = identities[key]
         core.write_state(directory, state)
-        if shot.get("schedule", {}).get("group"):
+        if continuity.requires_recheck(shot):
             core.check_targets(directory, project, episode, state, [shot], identities)
         core.execute_step("run", directory, project, state, shot)
         done.append(key)

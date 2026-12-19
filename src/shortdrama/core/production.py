@@ -1130,7 +1130,8 @@ def main(argv=None):
                     if end > result["frames"]:
                         raise Error("Cut exceeds decoded video")
                     result["cut"] = scene_audit.inspect_range(
-                        directory, path, result["video_sha256"], plates, args.start_frame, end
+                        directory, path, result["video_sha256"], plates, args.start_frame, end,
+                        occlusion=visual_audit.settings(shot).get("occlusion")
                     )
         elif args.command == "timing":
             if not args.project_dir:

@@ -347,11 +347,17 @@ flowchart TD
 
 本地原件可放在 `projects/<作品标识>/3d/`，用 `scenes/` 保存 `.blend`，`characters/` 保存代理模型，`scripts/` 保存复跑脚本，`renders/<集号>/` 保存导出和审阅记录。按镜头版本登记场景文件、相机名、帧号、导出文件及所依据的定稿版本。字段接入见[执行规格的预演与粗剪](workflow-execution-spec.md#5-旁白预演和粗剪)。
 
-当前工作区的 Blender 5.3.0 位于仓库本地工具目录。从仓库根目录可核对版本，其他工作区按实际安装路径调用。
+仅三维项目需要此步骤。使用[场景导出清单](../../examples/stage-export.json)，填写项目内相对路径、定稿空景哈希、对象名、透视相机名和 Blender 帧号。帧窗左闭右开，导出首帧和结束前一帧。角色用根对象的世界坐标和世界 Z 轴朝向，道具优先取对象自定义属性 `holder`，无此属性才用清单值。易手时需在场景中准确记录或分镜后复核。导出器读取活动场景并禁用文件内脚本，只用可信的自包含工程。
+
+在仓库根目录运行以下命令，按本机安装位置替换 `blender`。也可在已有 `bpy` 的独立 Python 环境运行 `PYTHONPATH=src python3 -m shortdrama.stage_export`，后接同样的项目参数。
 
 ```bash
-.tools/blender-5.3.0/mounted/Blender.app/Contents/MacOS/Blender --version
+blender --background --factory-startup --disable-autoexec --python-exit-code 1 \
+  --python src/shortdrama/stage_export.py -- --project-dir projects/demo-work \
+  --manifest 3d/export.json --output 3d/stages/v02
 ```
+
+输出目录必须为新目录。检查导出的逐镜 JSON 后再由摄影登记 `schedule.stage_snapshot`。快照包含源场景 SHA-256，组内共用同一源文件。旧快照没有 `source_scene` 时沿用原校验，程序不自动重写历史场景或镜头表。
 
 ### 6.3 武打镜头的关键姿势与本地预演
 

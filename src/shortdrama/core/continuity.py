@@ -95,7 +95,7 @@ def _state(value, where):
                        "target": _point(camera.get("target"), where + ".camera.target"), "lens_mm": lens}}
 
 
-def read_snapshot(directory, episode, shot, group):
+def read_snapshot(directory, episode, shot, group, scene_hashes=None):
     """Load and validate the stage-baseline snapshot of one group shot."""
     core = _core()
     key = core.shot_key(shot)
@@ -126,7 +126,19 @@ def read_snapshot(directory, episode, shot, group):
         raise _error(where + ".empty_plate.file not found: " + plate["file"])
     if core.sha256(plate_path) != plate["sha256"]:
         raise _error(where + ": empty plate file differs from its sha256")
-    return {"sha256": checksum, "stage": data["stage"], "wardrobe": data["wardrobe"], "time_of_day": data["time_of_day"],
+    scene = data.get("source_scene")
+    if "source_scene" in data:
+        if not isinstance(scene, dict):
+            raise _error(where + ": invalid source_scene")
+        source = _relative_file(directory, scene.get("file"), where + ".source_scene.file")
+        if not source.is_file():
+            raise _error(where + ": missing source scene")
+        cache = scene_hashes if scene_hashes is not None else {}
+        if source not in cache:
+            cache[source] = core.sha256(source)
+        if cache[source] != scene.get("sha256"):
+            raise _error(where + ": changed source scene")
+    return {"sha256": checksum, "source_scene": scene, "stage": data["stage"], "wardrobe": data["wardrobe"], "time_of_day": data["time_of_day"],
             "empty_plate": {"asset": plate["asset"], "file": plate["file"], "sha256": plate["sha256"]},
             "start": _state(data.get("start"), where + ".start"), "end": _state(data.get("end"), where + ".end")}
 
@@ -220,6 +232,7 @@ def validate_groups(directory, episode, *, hashes=None):
             raise _error(core.shot_key(shot) + ": schedule.group must be a non-empty string")
         members.setdefault(group, []).append(shot)
     result = {}
+    scene_hashes = {}
     for group, shots in members.items():
         rows = []
         for shot in shots:
@@ -227,7 +240,7 @@ def validate_groups(directory, episode, *, hashes=None):
             setup = shot["schedule"]
             if not isinstance(setup.get("after"), list):
                 raise _error(key + ": schedule.after must be a list")
-            rows.append((shot, key, setup, read_snapshot(directory, episode, shot, group)))
+            rows.append((shot, key, setup, read_snapshot(directory, episode, shot, group, scene_hashes)))
         for index in range(1, len(rows)):
             _, prev_key, _, previous = rows[index - 1]
             shot, key, setup, snapshot = rows[index]
@@ -239,7 +252,7 @@ def validate_groups(directory, episode, *, hashes=None):
                    or not link["check"].strip() for link in links):
                 raise _error("Continuity group {}: {} dependency on {} requires kind frame or state and check".format(
                     group, key, prev_key))
-            for field in ("stage", "wardrobe", "time_of_day"):
+            for field in ("stage", "wardrobe", "time_of_day", "source_scene"):
                 if previous[field] != snapshot[field]:
                     raise _error("Continuity group {}: {} {} differs from {} ({!r} vs {!r})".format(
                         group, key, field, prev_key, snapshot[field], previous[field]))
@@ -250,6 +263,15 @@ def validate_groups(directory, episode, *, hashes=None):
         if hashes is not None:
             hashes.update({key: snapshot["sha256"] for _, key, _, snapshot in rows})
     return result
+
+
+def requires_recheck(shot):
+    """Recheck version-dependent evidence across the quote/submit boundary."""
+    setup = shot.get("schedule") or {}
+    spec = shot.get("previs")
+    links = setup.get("after")
+    return bool(setup.get("group") or (isinstance(spec, dict) and "entrance" in spec)
+                or (isinstance(links, list) and any(isinstance(link, dict) and link.get("cut") for link in links)))
 
 
 def inspect_groups(directory, episode):

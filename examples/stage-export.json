@@ -1,0 +1,18 @@
+{
+  "blend": "3d/scenes/courtyard.blend",
+  "group": "SC02-wall",
+  "stage": "courtyard-wall",
+  "wardrobe": "日景常服",
+  "time_of_day": "春日午后",
+  "empty_plate": {
+    "asset": "env-courtyard-wall@v01",
+    "file": "scenes/空景-墙下-v01.png",
+    "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  "characters": {"char-a": "ActorA", "char-b": "ActorB"},
+  "props": {"prop-key": {"object": "Key", "holder": "char-b"}},
+  "shots": [
+    {"shot": "E01-SC02-SH001@v01", "camera": "Wide", "frames": [1, 49]},
+    {"shot": "E01-SC02-SH002@v01", "camera": "Close", "frames": [49, 97]}
+  ]
+}

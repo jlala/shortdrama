@@ -127,29 +127,41 @@ def evidence(directory, sources, labels):
     return result
 
 
-def compare_images(directory, plates, images):
+def compare_images(directory, plates, images, *, occlusion=None):
     """Images are exact frame stills in playback order, labeled with frame indices or endpoint names."""
     labels = [p["id"] for p in plates] + list(images)
     report = evidence(directory, plates + list(images.values()), labels)
-    landmarks = [edges(gray(p["file"])) for p in plates]
-    scores = {}
+    def visible(path):
+        points = edges(gray(path))
+        if not occlusion:
+            return points
+        left, top, width, height = occlusion
+        return {(x, y, axis) for x, y, axis in points
+                if not (left <= (4*x+2)/SIZE <= left+width and top <= (4*y+2)/SIZE <= top+height)}
+
+    landmarks = [visible(p["file"]) for p in plates]
+    scores, reverse, uncertain = {}, {}, []
     for name, image in images.items():
-        points = edges(gray(image["file"]))
+        points = visible(image["file"])
         scores[name] = [compare(p, points) for p in landmarks]
-    # A reference may be a different crop, a pan strip, or partly occluded. Ask for a visual check.
-    uncertain = [name for name, values in scores.items() if not any(v is not None and v >= .80 for v in values)]
-    return dict(report, plates=plates, coverage=scores, uncertain=uncertain,
+        reverse[name] = [compare(points, p) for p in landmarks]
+        # A dense foreground may cover a landmark or mimic a completely different plate.
+        # Require support in both directions from the same view. Never auto-approve.
+        if not any(a is not None and a >= .80 and b is not None and b >= .40
+                   for a, b in zip(scores[name], reverse[name])):
+            uncertain.append(name)
+    return dict(report, plates=plates, occlusion=occlusion, coverage=scores, reverse_coverage=reverse, uncertain=uncertain,
                 image_hashes={name: image["sha256"] for name, image in images.items()})
 
 
-def inspect_range(directory, video, checksum, plates, start, end, extra=()):
+def inspect_range(directory, video, checksum, plates, start, end, extra=(), *, occlusion=None):
     """Sample the retained interval, including the exact end-1 frame used for the handoff."""
     if type(start) is not int or type(end) is not int or not 0 <= start < end:
         raise Error("Invalid scene comparison frame range")
     indices = sorted({start, (start+end-1)//2, end-1, *extra})
     folder = directory / "role-work" / "visual-audit"
     folder.mkdir(parents=True, exist_ok=True)
-    key = hashlib.sha256(json.dumps([2, checksum, plates, indices], sort_keys=True).encode()).hexdigest()
+    key = hashlib.sha256(json.dumps([3, checksum, plates, indices, occlusion], sort_keys=True).encode()).hexdigest()
     target = folder / (key + ".range.json")
     for plate in plates:
         media.verified(plate)
@@ -169,7 +181,7 @@ def inspect_range(directory, video, checksum, plates, start, end, extra=()):
             if not f.is_file():
                 raise Error("Missing evidence frame " + str(i))
             images[f"f{i}"] = {"file": str(f), "sha256": core.sha256(f)}
-        report = compare_images(directory, plates, images) if plates else evidence(
+        report = compare_images(directory, plates, images, occlusion=occlusion) if plates else evidence(
             directory, list(images.values()), list(images))
         report.update(video_sha256=checksum, frame_range=[start, end])
         if core.sha256(Path(video)) != checksum:

@@ -128,6 +128,13 @@ class RoleFlowTests(unittest.TestCase):
         md = Path(ref["file"])
         self.assertEqual(core.sha256(md), ref["sha256"])
         text = md.read_text()
+        self.assertIn("对白估算超出", text)
+        self.assertEqual(rec["details"]["dialogue_overruns"][0]["available"], 8)
+        from shortdrama.orchestration import av_script
+        measured = copy.deepcopy(direction)
+        measured["scenes"][0]["av_beats"][0]["dialogue_frames"] = 7
+        _, details = av_script.render(self.project, "E01", script, measured)
+        self.assertFalse(details["dialogue_overruns"])
         self.assertIn("00:00:08–00:01:00", text)
         self.assertIn("00:01:00–00:02:00", text)
         self.assertIn("抬头 &#124; 回望", text)

@@ -62,6 +62,24 @@ preview取每镜头本地首帧，输出静态预演。rough-cut取显式选用�
 - 快照 `schema_version` 为 `"1"`，`shot` 必填且等于本镜的 `shot_id@revision`，`group` 与 `schedule.group` 一致，含 `stage`、`empty_plate`（`asset`、`file`、`sha256`，程序核对项目内空景文件哈希）、`wardrobe`、`time_of_day`，以及 `start`、`end` 两帧状态：`characters`（每位角色 `x`、`y`、`yaw_deg`，可选 `z`）、`props`（`holder` 与 `x`、`y`、`z`）、`camera`（`position`、`target` 三元坐标与 `lens_mm`）。示例见 [stage-snapshot.json](../../examples/stage-snapshot.json)。
 - 相邻组内镜头以前镜 `end` 对比后镜 `start`：`stage`、`wardrobe`、`time_of_day`、`empty_plate` 必须相同；出镜角色与道具集合一致，角色位移 ≤ 0.05 m、朝向差 ≤ 10°，道具持有者不变且位移 ≤ 0.05 m；至少两名角色时，两台相机须位于角色连线同一侧（不越 180° 轴线）且朝向角色。焦段与机位距离可变（同轴切近景）。
 
+#### 入画与换机位
+
+新镜头在 `schedule.after` 的依赖中写 `cut`。同机位连续动作使用 `continuous` 和 `kind: frame`，只接受实帧。换机位使用 `reframe` 和 `kind: state`，`derivation` 同时绑定实际剪点、不同的新首帧和重构依据。换场使用 `scene_change` 和 `kind: state`，保留前镜审片依赖，三维换场另起镜组。旧依赖省略 `cut` 时沿用原规则。
+
+单人转多人同镜使用多参考时，按下例填写 `previs`。首尾、首次可辨、稳定同框分别实附为 `references` 中的 `reference`，多人分批入画继续增加姿态。角色、空景、道具的定稿版本列入 `asset_ids`。受管画布核对角色与空景类别、参考文件哈希、资源绑定和预演签收依据。只有端帧的模式按原规则拆镜，分别验收后再接续。程序按显式声明检查，人物是否可辨、是否按定稿绘制仍需逐图核验。旧镜头不会因缺少新增声明而自动退审。
+
+```json
+{
+  "still": "shots/start.png",
+  "poses": ["shots/enter.png", "shots/together.png"],
+  "entrance": {
+    "initial": "actor-a@v01",
+    "visible": ["actor-a@v01", "actor-b@v01"],
+    "end": "shots/end.png"
+  }
+}
+```
+
 **门禁位置。** 仅声明三维连续镜组的镜头使用场基准，二维项目保留原有依赖与输入指纹。程序对实际读取的快照字节计算 SHA-256，纳入镜头输入指纹，不解析 Blender 文件。组内的 `state` 换机位接续需提供实际剪点参考，或在依赖的 `derivation` 中绑定 `source_sha256`、`file_sha256` 和非空 `note`。实际画面与机位仍由审片人确认。
 
 `plan` 把快照及组内链错误列在 `storyboard_issues`，暂停该组和依赖镜，保留独立镜头排拍。摄影整单交付仍须通过完整检查。短剧画布建卡、报价与送拍检查就绪状态，旧入口 `workflow quote` 按请求范围核对，含排拍依赖的正式提交走 `pipeline dispatch`。
@@ -184,7 +202,7 @@ PYTHONPATH=src python3 -m shortdrama pipeline --project-dir projects/demo-work -
 
 可加 `prop` 框检查道具相对尺度。足部需要 `foot` 框及 `contact: [起帧, 结束帧]` 指定脚应着地不动的区间。透视、旋转、局部遮挡等都会影响估计。画面突变、近静止、运动反向及边缘轮廓消失或突现按帧记录。跟踪使用缩小的灰度帧与局部特征块，按源帧顺序，不对混合剪辑自动拆镜。单条超过 3600 帧需按镜头复核。
 
-**报告与决定。** `clear` 为已检查项未见告警，`review` 有疑点，`limited` 表示运镜意图未识别、缺少空景或可跟踪特征不足，`error` 表示检查未完成。均保留审片员决定。看 `findings` 的零基半开帧区间和 `advice`，对照 `evidence.board` 与原片，`labels` 给出排列顺序。边缘结构的检测覆盖左上、上沿、右上、左右侧及下角，轮廓变化可能来自人物遮挡。空景比较采用相近构图下的方向边缘覆盖率，低于 0.80 或特征不足标待核，不能把数值解读为画面正确概率。大幅裁切、透视、换景和新露出的建筑必须逐一核实。没有绑定空景时补齐定稿参考，禁止把前镜画面当作空景。
+**报告与决定。** `clear` 为已检查项未见告警，`review` 有疑点，`limited` 表示运镜意图未识别、缺少空景或可跟踪特征不足，`error` 表示检查未完成。均保留审片员决定。看 `findings` 的零基半开帧区间和 `advice`，对照 `evidence.board` 与原片，`labels` 给出排列顺序。边缘结构的检测覆盖左上、上沿、右上、左右侧及下角，轮廓变化可能来自人物遮挡。空景比较要求同一机位的正向边缘覆盖率达到 0.80 且反向覆盖率达到 0.40，低于阈值或任一方向特征不足标待核。可用 `visual_audit.occlusion` 声明固定遮挡矩形（归一化左、上、宽、高），仅从实片与空景的边缘对比中排除该区，结果至少为 `limited`。阈值用于筛选复查帧，不能把数值解读为画面正确概率。大幅裁切、透视、换景和新露出的建筑必须逐一核实。没有绑定空景时补齐定稿参考，禁止把前镜画面当作空景。
 
 **两次复核。** 有定稿空景的镜头在 `review approve` 时按保留范围重抽首、中、末，最后一张必须和导出的 `end_frame - 1` 哈希相同。审片员先核真实画面，提交 `scene_note`（CLI 为 `--scene-note`），写明空景版本、可见地标与遮挡或透视依据。即梦短剧画布预演另将本镜空景和正式端帧、关键姿态放在一起，放行时导演也交 `scene_note`。缺证据时退回，不让错误尾帧变成下一镜的美术基准。旧审片记录保留，旧端帧进入新预演时按现行规则复查。换机位用新机位空景重构并记录来源，纯状态承接用 `kind: state`。
 
@@ -320,3 +338,10 @@ audit探测实际集文件并查重复、大小、逐集时长及漫剧首次上
 
 - 画布 CLI 1.4.2 已核对执行器使用的请求参数和响应字段，实机复核既有视频节点读回及报价回执结构。既有样本的不可确认报价与 1.4.1 回执一致。保存、提交、授权预算和防重复提交按契约与模拟测试核对。可确认报价、原任务查询和带校验下载曾在 1.4.1 通过。图片背景与提示词视频编辑的发现、校验和授权在 CLI 单独操作。[画布 CLI 验证范围](../guides/即梦画布CLI-官方说明摘要.md#验证范围)
 - 短剧 CLI 1.0.11 已在原画布复核既有首尾帧节点读回和报价。HTTPS 引用与同步音频按命令契约和模型目录核对，云端执行效果随实际制作验证。[CLI 入口与命令](../../README.md#即梦短剧-cli当前入口)
+
+
+### 视听脚本对白预算与本地回归
+
+新导出的视听脚本保留导演权重决定的帧界。每拍对白按项目 `dialogue_chars_per_second` 粗估，默认每秒 4 个字母或数字类字符（含汉字），标点不计。朗读实测后可在对应 `av_beats` 条目写正整数 `dialogue_frames`。超出的帧数显示在 Markdown 和 `dialogue_overruns` 中，不自动改变时长或重写签收稿。
+
+本地历史样本可用 `SHORTDRAMA_MOTION_CASES=本地清单.json python3 -m unittest tests.test_local_motion` 重跑。清单为数组，每项提供 `name`、视频绝对路径 `file`、`sha256`、含定稿空景的 `settings`、预期 `status` 及 `expected`、`forbidden` 告警码列表。证据只写临时目录，具体作品样本和清单不提交。Blender 集成测试在安装了 bpy 的独立环境运行 `python3 -m unittest tests.test_stage_export`。

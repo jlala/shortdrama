@@ -9,6 +9,7 @@ from shortdrama.core import workflow as core
 from shortdrama.orchestration import role_flow as roles
 from shortdrama.media import scene_audit
 from shortdrama.platform import canvas_assets, canvas_video
+from shortdrama.media import entrance
 
 Error = core.WorkflowError
 STAGES = ("previs_review", "previs_materials")
@@ -72,6 +73,19 @@ def inputs(directory, shot, state, assets, supplement):
                 images.insert(0, view)
     pose_files = [local(name) for name in poses]
     still = local(spec.get("still"))
+    extra = {}
+    try:
+        if entrance.required(spec, art):
+            if (not all(art.values()) or not any(rows[0].get("type") == "scene" for rows in art.values())
+                    or any(art[aid][0].get("type") != "role" for aid in spec["entrance"]["visible"])):
+                raise Error("入画角色、空景和道具须使用已签收的美术版本")
+            end = local(roles.required_text(spec["entrance"].get("end"), "entrance.end"))
+            bound = {r["local"]["sha256"] for r in references if r["usage"] == "reference" and r["local"]}
+            extra["entrance_frames"] = entrance.check_frames(
+                still and still["sha256"], [p and p["sha256"] for p in pose_files], end and end["sha256"], bound)
+            extra["entrance_end"] = end
+    except Error as exc:
+        issues.append(str(exc))
     still_source = "摄影指定静帧"
     gif = local(spec.get("gif"))
     if not still:
@@ -83,9 +97,11 @@ def inputs(directory, shot, state, assets, supplement):
     if not still:
         issues.append("需补本镜静帧或走位草图")
     motion = spec.get("motion_check")
-    if motion and not gif and len({p["sha256"] for p in pose_files if p}) < 3:
+    if extra:
+        motion = motion or "检查新增人物首次可辨和稳定同框的姿态"
+    if motion and not gif and not extra and len({p["sha256"] for p in pose_files if p}) < 3:
         issues.append("按动作疑点补起势、中间姿态和落点，或交已制作的动态 GIF")
-    return {"shot": key, "design": roles.digest(shot), "assets": art, "still": still, "still_source": still_source,
+    return {**extra, "shot": key, "design": roles.digest(shot), "assets": art, "still": still, "still_source": still_source,
             "poses": pose_files, "gif": gif, "motion_check": motion, "endpoints": endpoints, "references": references,
             "seconds": shot["planned_edit_seconds"], "issues": issues}
 
@@ -121,6 +137,8 @@ def motion_file(folder, view):
         result = view["gif"]
     elif view["motion_check"] and not view["issues"]:
         poses = view["poses"]
+        if view.get("entrance_end"):
+            poses = [view["still"], *poses, view["entrance_end"]]
         seconds = media.finite(view["seconds"], "planned_edit_seconds", True)
 
         frames = round(seconds * 20)
@@ -273,7 +291,11 @@ def scene_material(view):
     plates = [dict(files[0], id=aid) for aid, files in view.get("assets", {}).items()
               if files and files[0].get("type") == "scene"]
     images = {frame["usage"]: frame["image"] for frame in view.get("endpoints", []) if frame.get("image")}
+    if view.get("entrance_end"):
+        images["entrance_start"] = view["still"]
     images.update({f"pose_{i}": ref for i, ref in enumerate(view.get("poses", []), 1) if ref})
+    if view.get("entrance_end"):
+        images["entrance_end"] = view["entrance_end"]
     return plates, images
 
 
@@ -311,7 +333,11 @@ def motion_board(directory, ep, shot, material, state):
     for frame in view["endpoints"]:
         if frame["usage"] == "firstFrame" and frame.get("image"):
             panels.append(("firstFrame", frame["image"]))
+    if view.get("entrance_end"):
+        panels.append(("entrance start", view["still"]))
     panels.extend(("pose " + str(i), ref) for i, ref in enumerate(view["poses"], 1))
+    if view.get("entrance_end"):
+        panels.append(("entrance end", view["entrance_end"]))
     for frame in view["endpoints"]:
         if frame["usage"] == "lastFrame" and frame.get("image"):
             panels.append(("lastFrame", frame["image"]))

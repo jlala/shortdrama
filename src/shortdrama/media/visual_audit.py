@@ -12,7 +12,7 @@ from shortdrama.core import production as media
 from shortdrama.core import workflow as core
 from shortdrama.media import scene_audit
 
-VERSION = 8
+VERSION = 9
 SIZE = 256
 MAX_FRAMES = 3600
 MODES = ("auto", "fixed", "push", "pull", "pan_left", "pan_right", "track", "handheld", "mixed")
@@ -23,7 +23,7 @@ def settings(shot):
     config = shot.get("visual_audit", {})
     if not isinstance(config, dict):
         raise core.WorkflowError("visual_audit must be an object")
-    unknown = set(config) - {"mode", "scene", "scene_id", "prop", "foot", "contact", *DEFAULTS}
+    unknown = set(config) - {"mode", "scene", "scene_id", "occlusion", "prop", "foot", "contact", *DEFAULTS}
     if unknown:
         raise core.WorkflowError("Unknown visual_audit fields: " + ", ".join(sorted(unknown)))
     mode = config.get("mode", "auto")
@@ -43,7 +43,7 @@ def settings(shot):
         found = [k for k, pat in patterns.items() if re.search(pat, camera)]
         mode = "mixed" if len(found) > 1 else next(iter(found), "auto")
     regions = {}
-    for key in (*DEFAULTS, "prop", "foot"):
+    for key in (*DEFAULTS, "prop", "foot", "occlusion"):
         box = config.get(key, DEFAULTS.get(key))
         if box is None and key not in DEFAULTS:
             continue
@@ -53,6 +53,8 @@ def settings(shot):
             raise core.WorkflowError("Invalid normalized x,y,width,height: visual_audit." + key)
         regions[key] = box
     result = {"mode": mode, "regions": regions}
+    if "occlusion" in regions:
+        result["occlusion"] = regions.pop("occlusion")
     if "foot" in regions or "contact" in config:
         bounds = config.get("contact")
         if ("foot" not in regions or not isinstance(bounds, list) or len(bounds) != 2
@@ -346,6 +348,10 @@ def audit(directory, path, checksum, shot, *, state=None, episode=None):
     if summary is None:
         motion, changes, borders = decode(path, config)
         summary = evaluate(config, motion, changes, borders)
+        if config.get("occlusion"):
+            summary["missing"].append("occluded_region")
+            if summary["status"] == "clear":
+                summary["status"] = "limited"
         summary["scene_status"] = "unavailable" if not plates else "sampled"
         if not plates:
             summary["missing"].append("scene")
@@ -359,7 +365,7 @@ def audit(directory, path, checksum, shot, *, state=None, episode=None):
                              else [start, (start+end-1)//2, end-1])
                 if len(extra) >= 6:
                     break
-            evidence = scene_audit.inspect_range(directory, path, checksum, plates, 0, summary["frames"], extra)
+            evidence = scene_audit.inspect_range(directory, path, checksum, plates, 0, summary["frames"], extra, occlusion=config.get("occlusion"))
             summary["evidence"] = evidence
             if evidence.get("uncertain"):
                 summary["scene_status"] = "needs_check"
@@ -367,7 +373,7 @@ def audit(directory, path, checksum, shot, *, state=None, episode=None):
                 frame = int(label[1:])
                 summary["status"] = "review"
                 summary["findings"].append({"code": "scene_unverified", "frames": [frame, frame+1],
-                                            "advice": "与定稿空景结构匹配不足，对照机位、遮挡与固定物，禁用未核尾帧。"})
+                                            "advice": "空景双向边缘证据不足，对照机位、遮挡与固定物，禁用未核尾帧。"})
         if core.sha256(path) != checksum:
             raise core.WorkflowError("Visual audit source changed during inspection")
         media.write_json(report, {"source": spec, "summary": summary, "frame_delta": changes,

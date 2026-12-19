@@ -73,6 +73,17 @@ class VideoNodeTests(CanvasFixture):
         self.assertEqual(op["input"]["video_request"], self.shot["video_request"])
         self.assertEqual(op["video_node"]["generation"], record["generation"])
 
+    def test_frozen_asset_and_model_reference_must_match(self):
+        self.accept()
+        record = self.ledger()["video_nodes"][self.key]
+        bad = copy.deepcopy(record)
+        bad["generation"]["references"][0]["ref"] = "resource:99999999"
+        with self.assertRaisesRegex(core.WorkflowError, "frozen bindings"):
+            novel_batch.verify_previs(self.key, bad)
+        record["bindings"]["art"][self.shot["asset_ids"][0]][0]["sha256"] = "0" * 64
+        with self.assertRaisesRegex(core.WorkflowError, "asset version"):
+            novel_batch.verify_previs(self.key, record)
+
     def test_resource_only_reference_reaches_submission_and_local_selection(self):
         aid = self.shot["asset_ids"][0]
         rid = self.mapping["assets"][aid][0]["resource_id"]
@@ -137,7 +148,8 @@ class VideoNodeTests(CanvasFixture):
                       references=[{"file": "blue.png", "usage": "lastFrame"}],
                       schedule={"assets_ready": True, "after": [{"shot": self.key, "kind": "frame", "check": "接杯子落稳"}]})
         self.shot["planned_edit_seconds"]=1
-        self.sheet["shots"].append(second); self.sheet["edit_order"].append(core.shot_key(second))
+        self.sheet["shots"].append(second)
+        self.sheet["edit_order"].append(core.shot_key(second))
         self.accept()
         self.assertEqual(set(self.ledger()["video_nodes"]), {self.key})
         file = self.root/"take.mp4"

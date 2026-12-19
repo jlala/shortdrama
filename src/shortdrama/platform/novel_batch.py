@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 import uuid
 
+from shortdrama.core import continuity
 from shortdrama.core import production as media
 from shortdrama.core import workflow as core
 
@@ -156,6 +157,37 @@ def verify_previs(key, entry):
     images = [material["board"], material["motion"], view["still"], *view["poses"],
               *(r["local"] for r in view["references"]),
               *(r for group in view["assets"].values() for r in group)]
+    actual_refs = entry["bindings"]["references"]
+    sent = [{k: r[k] for k in ("usage", "ref", "name") if k in r} for r in actual_refs]
+    if sent != entry["generation"].get("references", []):
+        raise Error(key + ": generation references differ from frozen bindings")
+    ordinary = [r for r in actual_refs if r["usage"] == "reference"]
+    expected_refs = [r for r in view["references"] if r["usage"] == "reference"]
+    if len(ordinary) < len(expected_refs):
+        raise Error(key + ": missing approved reference")
+    for actual, expected in zip(ordinary, expected_refs):
+        local = expected.get("local")
+        rid = expected.get("resource_id")
+        if ((rid and actual["ref"] != "resource:" + rid)
+                or (local and actual.get("file") and actual["sha256"] != local["sha256"])
+                or (local and not actual.get("file") and not rid)
+                or actual.get("name") != expected.get("name")):
+            raise Error(key + ": reference differs from the approved previs")
+    for aid, assets in view["assets"].items():
+        recorded = entry["bindings"]["art"].get(aid, [])
+        if [(r["resource_id"], r["sha256"]) for r in assets] != [
+                (r["resource_id"], r["sha256"]) for r in recorded]:
+            raise Error(key + ": asset version differs from approved previs: " + aid)
+        if not view["endpoints"] and assets:
+            ids = {"resource:" + r["resource_id"] for r in assets}
+            if not any(r["ref"] in ids for r in ordinary):
+                raise Error(key + ": missing actual art reference: " + aid)
+    if view.get("entrance_frames"):
+        images.append(view["entrance_end"])
+        mapping = {r["sha256"]: r["ref"] for r in ordinary if r.get("sha256")}
+        sequence = view["entrance_frames"]
+        if not set(sequence).issubset(mapping) or len({mapping[k] for k in sequence}) != len(sequence):
+            raise Error(key + ": missing or repeated entrance binding")
     endpoints = [r for r in entry["bindings"]["references"] if r["usage"] != "reference"]
     if len(endpoints) != len(view["endpoints"]):
         raise Error(key + ": endpoint count differs from previs")
@@ -207,6 +239,7 @@ def submit(directory, project, state, shots, identities, prepared=None, *, episo
             if ((record["project_id"], record["team_id"]) != (project_id, team_id)
                     or record["inputs"] != identities[key] or record["status"] != "quoted"):
                 raise Error(key + ": video preparation is stale")
+            verify_previs(key, record)
             node, req = record["node_id"], record["generation"]
         if not isinstance(node, str) or not re.fullmatch(r"[0-9]+", node):
             raise Error(key + ": invalid video node ID")
@@ -262,7 +295,7 @@ def submit(directory, project, state, shots, identities, prepared=None, *, episo
             verify_previs(core.shot_key(shot), prepared[core.shot_key(shot)])
             core.check_budget(latest, state, shot, total)
         project = latest
-    if any((s.get("schedule") or {}).get("group") for s in shots):
+    if any(continuity.requires_recheck(s) for s in shots):
         sheet = core.episode_path(directory, episode_id)
         if not sheet.is_file():
             sheet = directory / "shots.json"
