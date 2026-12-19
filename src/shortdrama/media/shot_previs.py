@@ -300,9 +300,9 @@ def scene_material(view):
     return plates, images
 
 
-def stage(entry, view, directory=None):
+def stage(entry, view, directory):
     material = entry.get("material", {})
-    basis = roles.digest(portable.identity(directory, view) if directory else view)
+    basis = roles.digest(portable.identity(directory, view))
     if material.get("basis") != basis or not intact(material.get("board")):
         return "prepare_previs"
     if material.get("motion") and not intact(material["motion"]):

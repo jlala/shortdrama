@@ -47,18 +47,28 @@ def path_warnings(root, documents):
     return {"external_paths": sorted(external), "excluded_paths": sorted(omitted)}
 
 
-def verify_finals(root, state):
+def verify_finals(root, state, *, errors=None):
     count = 0
     for episode, versions in state.get("finals", {}).items():
         for version, record in versions.items():
+            valid = True
             for field in ("file", "tail"):
-                if not isinstance(record.get(field), str):
-                    raise Error(f"{episode}@{version}: missing {field}")
-                path = (root / record[field]).resolve()
-                checksum = record.get("sha256" if field == "file" else "tail_sha256")
-                if not path.is_relative_to(root) or not path.is_file() or core.sha256(path) != checksum:
-                    raise Error(f"{episode}@{version}: unverifiable local {field}")
-            count += 1
+                try:
+                    name = record.get(field)
+                    if not isinstance(name, str) or not name:
+                        raise Error("missing " + field)
+                    path = (root / name).resolve()
+                    checksum = record.get("sha256" if field == "file" else "tail_sha256")
+                    if not path.is_relative_to(root) or not path.is_file() or core.sha256(path) != checksum:
+                        raise Error("unverifiable local " + field)
+                except (Error, OSError, ValueError, RuntimeError) as exc:
+                    message = f"{episode}@{version}: {exc}"
+                    if errors is None:
+                        raise Error(message) from exc
+                    errors.append(message)
+                    valid = False
+            if valid:
+                count += 1
     return count
 
 
@@ -83,9 +93,11 @@ def migrate(directory, destination, dry_run):
         if busy:
             raise Error("Reconcile active operations before migrating: " + ", ".join(busy))
         files = list(inventory(root))
+        errors = []
+        verified = verify_finals(root, state, errors=errors if dry_run else None)
         report = {"project_id": project["project_id"], "destination": str(dest), "dry_run": dry_run,
                   "files": len(files), "bytes": sum(row[1] for row in files),
-                  "verified_finals": verify_finals(root, state), "generation_enabled": False,
+                  "verified_finals": verified, "errors": errors, "generation_enabled": False,
                   "excluded": sorted(p.name for p in root.iterdir() if p.name.startswith("."))}
         sheets = [core.read_json(root / path) for path, _, _ in files if path == Path("shots.json")
                   or (path.parent == Path("shots") and path.suffix == ".json")]

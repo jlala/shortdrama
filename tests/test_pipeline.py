@@ -226,6 +226,45 @@ class PipelineTests(unittest.TestCase):
             novel_batch.audit_credits(self.root, self.state, key)
         self.assertEqual((self.root / "state.json").read_bytes(), saved)
 
+    def test_mixed_scheduled_batch_only_prices_ready_shots(self):
+        for name in ("D", "E", "F"):
+            self.shots.append(dict(copy.deepcopy(self.shots[0]), shot_id=name))
+        self.ep["production_policy"] = {"version": "3", "visual": "2d"}
+        for shot in self.shots:
+            shot["cast"] = {"initial": [], "visible": []}
+        self.shots[1]["schedule"]["after"][0]["cut"] = "scene_change"
+        self.shots[3].update(render_mode="still", references=[{"file": "plate.png"}])
+        (self.root / "plate.png").write_bytes(b"plate")
+        self.save()
+        take = self.root / "take.mp4"
+        take.write_bytes(b"fixture")
+        ref = {"file": str(take), "sha256": core.sha256(take)}
+        self.state["operations"] = {"A@v01": {"phase": "submitted", "submit_id": "original"},
+                                    "C@v01": {"phase": "quoted"}}
+        self.state["local_results"] = {"E@v01": ref, "F@v01": ref}
+        self.state["selected"]["E"] = dict(ref, revision="v01")
+        identity = pipe.build_plan(self.root, self.project, self.ep, self.state)["items"][4]["inputs"]
+        self.state["reviews"] = {"E@v01": dict(ref, decision="approve", inputs=identity, id="approved",
+                                              tail=str(take), tail_sha256=ref["sha256"])}
+        core.write_state(self.root, self.state)
+        for command in ("quote", "run"):
+            with self.subTest(command=command), patch.object(core, "execute_step", return_value={"phase": "quoted"}) as step:
+                if command == "quote":
+                    with redirect_stdout(io.StringIO()) as out:
+                        self.assertEqual(core.main(["--project-dir", str(self.root), "quote", "--all"]), 0)
+                    result = json.loads(out.getvalue())
+                else:
+                    result = core.execute_batch(command, self.root, self.project, self.ep, self.state)
+                step.assert_called_once()
+                self.assertEqual(step.call_args.args[-1]["shot_id"], "C")
+                self.assertEqual([r["status"] for r in result["items"]],
+                                 ["skipped", "skipped", "processed", "skipped", "skipped", "skipped"])
+                self.assertEqual([r["plan_status"] for r in result["items"] if "plan_status" in r],
+                                 ["waiting", "local_still", "approved", "await_review"])
+                self.assertEqual(self.state["operations"]["A@v01"]["submit_id"], "original")
+        with self.assertRaisesRegex(core.WorkflowError, "not ready"):
+            core.check_targets(self.root, self.project, self.ep, self.state, [self.shots[1]])
+
     def test_direct_batch_rechecks_after_pricing(self):
         from shortdrama.orchestration import pipeline
         for change in ("revoke", "scope", "cap", "prompt", "reference", "canvas"):

@@ -5,6 +5,7 @@
 本仓库包含短剧／漫剧创作资料与本地制作工具，程序负责检查、执行和记录，创作者／Agent 负责创作与质量判断。
 
 - `src/shortdrama/` 为主包，`pyproject.toml` 声明包元数据、CLI 入口（`shortdrama` / `shortdrama-pipeline` / `shortdrama-production` / `shortdrama-workflow`）与 ruff 配置；`paths.py` 统一解析仓库根目录、`.tools/` 与 `.agents/skills/`。
+- `src/shortdrama/stage_export.py` 是可选的 Blender 三维场基准导出入口，支持 Blender 后台脚本和独立 bpy 环境。
 - `src/shortdrama/core/`：`workflow.py`（平台适配、预算、提交、恢复、下载与选用）、`production.py`（本地导入、旁白、分镜导出、预演、粗剪与打包）。
 - `src/shortdrama/platform/`：`novel_batch.py`（短剧画布已绑定视频节点的批次执行与对账）、`canvas_assets.py`（美术定稿后的短剧画布上传、版本绑卡、回读与回执）、`canvas_video.py`（摄影分镜验收后按就绪镜头创建视频节点、回读核价与授权提交）、`image_jobs.py`（美术、摄影缺图生图工单与结果签收）。
 - `src/shortdrama/media/`：`shot_previs.py`（宫格与动态预演）、`shot_edits.py`（单镜局部修画）、`finecut.py`（整集精剪与时间线重建）、`dialogue_audit.py` / `dialogue_edit.py` / `dialogue_asr.py`（定剪对白识别、审校与单句返修）。

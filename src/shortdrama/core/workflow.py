@@ -1430,34 +1430,54 @@ def recheck_single(directory, project, state, shot, record, amount):
                        identities=identities)
 
 
-def check_targets(directory, project, episode, state, targets, identities=None):
+def scheduled_items(directory, project, episode, state, targets):
     from shortdrama.orchestration import policy
     enforce = policy.resolve(state, episode)["version"] == "3"
     scheduled = [shot_key(s) for s in targets if enforce or "schedule" in s]
     if not scheduled:
-        return
+        return {}
     from shortdrama.orchestration.scheduling import build_plan
     items = {i["shot"]: i for i in build_plan(directory, project, episode, state)["items"]}
-    for key in scheduled:
-        if identities is not None and items.get(key, {}).get("inputs") != identities[key]:
+    return {key: items.get(key) for key in scheduled}
+
+
+def check_targets(directory, project, episode, state, targets, identities=None):
+    for key, item in scheduled_items(directory, project, episode, state, targets).items():
+        if item is None:
+            raise WorkflowError(key + ": not ready for quotation or submission outside edit_order")
+        if identities is not None and item["inputs"] != identities[key]:
             raise WorkflowError(key + ": inputs changed during quotation")
-        if key not in items or items[key]["status"] != "ready":
-            reasons = items.get(key, {}).get("reasons", [])
+        if item["status"] != "ready":
+            reasons = item["reasons"]
             raise WorkflowError(key + ": not ready for quotation or submission " + " ".join(reasons))
 
 
 def execute_batch(command, directory, project, episode, state):
-    if command in ("quote", "run"):
-        check_targets(directory, project, episode, state, batch_shots(episode))
+    shots = batch_shots(episode)
+    pricing = command in ("quote", "run")
+    planned = scheduled_items(directory, project, episode, state, shots) if pricing else {}
     results = []
-    for shot in batch_shots(episode):
+    for shot in shots:
         key = shot_key(shot)
         record = state["operations"].get(key, {})
         phase = record.get("phase")
-        if command in ("run", "quote") and phase not in (None, "saving", "saved", "quoted"):
+        if pricing and phase not in (None, "saving", "saved", "quoted"):
             # A paid or uncertain version must never become a fresh submission.
             results.append({"shot": key, "status": "skipped", "phase": phase, "reason": "Use resume for the original task"})
             continue
+        if pricing:
+            item = planned.get(key)
+            if key in planned and item is None:
+                raise WorkflowError(key + ": missing from shooting plan")
+            if item and item["status"] != "ready":
+                results.append({"shot": key, "status": "skipped", "phase": phase,
+                                "plan_status": item["status"], "reason": " / ".join(item["reasons"]) or item["status"]})
+                continue
+            if not item and (shot.get("render_mode") == "still" or key in state.get("local_results", {})
+                             or key in state.get("reviews", {})):
+                results.append({"shot": key, "status": "skipped", "phase": phase,
+                                "reason": "Local or reviewed shot"})
+                continue
         if command == "resume" and not record.get("submit_id"):
             results.append({"shot": key, "status": "skipped", "phase": phase, "reason": "No original submit_id"})
             continue

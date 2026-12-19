@@ -81,6 +81,15 @@ class ProjectMaintenanceTests(unittest.TestCase):
         self.state["operations"].clear()
         self.state["finals"] = {"E01": {"v1": dict(self.ref, sha256="invalid")}}
         core.write_state(self.root, self.state)
+        with redirect_stdout(io.StringIO()) as output:
+            result = pipeline.main(["--project-dir", str(self.root), "migrate", "--to", str(self.dest), "--dry-run"])
+        report = json.loads(output.getvalue())
+        self.assertEqual(result, 2)
+        self.assertEqual(report["verified_finals"], 0)
+        self.assertEqual(len(report["errors"]), 2)
+        self.assertIn("E01@v1", report["errors"][0])
+        self.assertIn("external_paths", report)
+        self.assertFalse(self.dest.exists())
         with self.assertRaisesRegex(core.WorkflowError, "unverifiable"):
             migration.migrate(self.root, self.dest, False)
         self.assertFalse(self.dest.exists())
