@@ -159,3 +159,43 @@ class MotionTests(unittest.TestCase):
             self.assertNotEqual(shorter["board"], result["evidence"]["board"])
             plate.write_bytes(b"changed")
             self.assertEqual(va.inspect_candidate(root, clip, checksum, shot)["status"], "error")
+
+    def test_opening_frame_hook_flags_mismatch_and_passes_match(self):
+        try:
+            ff = media.tool("ffmpeg")
+        except core.WorkflowError as exc:
+            self.skipTest(str(exc))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clip, good_kf, bad_kf = root / "take.mp4", root / "good.png", root / "bad.png"
+            media.execute([ff, "-y", "-v", "error", "-f", "lavfi", "-i",
+                           "testsrc2=size=180x320:rate=12:d=0.5",
+                           "-c:v", "libx264", "-pix_fmt", "yuv420p", str(clip)])
+            media.execute([ff, "-y", "-v", "error", "-i", str(clip), "-frames:v", "1", "-update", "1", str(good_kf)])
+            media.execute([ff, "-y", "-v", "error", "-i", str(good_kf),
+                           "-vf", "crop=100:180:40:70,scale=180:320", "-update", "1", str(bad_kf)])
+            checksum = core.sha256(clip)
+
+            # Declared via references[slot=first_frame]
+            ok = va.audit(root, clip, checksum, {"camera": "定机", "references": [{"slot": "first_frame", "file": str(good_kf)}]})
+            self.assertEqual(ok["opening_frame_status"], "pass")
+            self.assertNotIn("opening_frame_mismatch", codes(ok))
+            self.assertTrue(Path(ok["opening_frame"]["side_by_side"]).is_file())
+
+            # Declared via visual_audit.opening_frame with mismatch
+            bad = va.audit(root, clip, checksum, {"camera": "定机", "visual_audit": {"opening_frame": str(bad_kf)}})
+            self.assertEqual(bad["opening_frame_status"], "mismatch")
+            self.assertEqual(bad["status"], "review")
+            self.assertIn("opening_frame_mismatch", codes(bad))
+            self.assertTrue(Path(bad["opening_frame"]["side_by_side"]).is_file())
+
+            # Cache invalidates if side-by-side PNG is removed
+            sbs = Path(ok["opening_frame"]["side_by_side"])
+            expected = core.sha256(sbs)
+            self.assertEqual(ok["opening_frame"]["side_by_side_sha256"], expected)
+            sbs.write_bytes(b"corrupted")
+            va.audit(root, clip, checksum, {"camera": "定机", "references": [{"slot": "first_frame", "file": str(good_kf)}]})
+            self.assertEqual(core.sha256(sbs), expected)
+            sbs.unlink()
+            rebuilt = va.audit(root, clip, checksum, {"camera": "定机", "references": [{"slot": "first_frame", "file": str(good_kf)}]})
+            self.assertTrue(Path(rebuilt["opening_frame"]["side_by_side"]).is_file())

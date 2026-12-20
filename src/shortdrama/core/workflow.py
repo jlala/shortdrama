@@ -173,16 +173,28 @@ def shot_key(shot):
 
 
 def check_budget(project, state, shot, quoted):
-    authorization = project["generation_authorization"]
+    return check_generation_budget(project, state, [shot_key(shot)], quoted)
+
+
+def check_generation_budget(project, state, versions, quoted):
+    authorization = project.get("generation_authorization")
+    if not isinstance(authorization, dict):
+        raise WorkflowError("Missing generation authorization")
     scope = authorization.get("scope")
     if (authorization.get("approved") is not True or not authorization.get("approval_ref")
-            or not isinstance(scope, list) or not ("*" in scope or shot_key(shot) in scope)):
+            or not isinstance(scope, list) or ("*" not in scope and any(not key or key not in scope for key in versions))):
         raise WorkflowError("No explicit generation authorization covers this shot version")
     if project.get("example_only"):
         raise WorkflowError("Example inputs cannot submit generation; prepare a real project")
     cap = credits(authorization.get("credit_cap"))
     amount = credits(quoted)
     occupied = Decimal("0")
+    for batch in state.get("dreamina_canvas_operations", {}).values():
+        # Older batches only recorded their authorized ceiling.
+        amount_used = batch.get("actual_credits")
+        if amount_used is None:
+            amount_used = batch.get("reserved_credits", batch.get("credit_ceiling"))
+        occupied += credits(amount_used)
     for record in state["operations"].values():
         if not isinstance(record, dict):
             raise WorkflowError("Invalid operation record")
@@ -499,12 +511,21 @@ def quote_shot(directory, state, shot):
     return record
 
 
+def check_canvas_submissions(state, project_id, node_ids):
+    for batch in state.get("dreamina_canvas_operations", {}).values():
+        if (batch.get("canvas_project_id") == project_id
+                and set(node_ids).intersection(batch["node_ids"])):
+            raise WorkflowError("Canvas node already submitted; inspect original submit IDs: "
+                                + str(batch["submit_ids"]))
+
+
 def run_shot(directory, project, state, shot):
     record = current_record(directory, state, shot)
     if record.get("project_id") != project.get("canvas_project_id"):
         raise WorkflowError("Current project canvas differs from this saved operation")
     if record["phase"] not in ("saved", "quoted"):
         raise WorkflowError("This version was submitted or is uncertain; use resume or a new revision")
+    check_canvas_submissions(state, record["project_id"], [record["node_id"]])
     # Check existing authorization before even issuing a confirmation request.
     check_budget(project, state, shot, record.get("quote_credits"))
     record = quote_shot(directory, state, shot)

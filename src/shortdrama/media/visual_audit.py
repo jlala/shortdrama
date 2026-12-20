@@ -10,6 +10,7 @@ import tempfile
 
 from shortdrama.core import production as media
 from shortdrama.core import workflow as core
+from shortdrama.media import opening_frame_audit
 from shortdrama.media import scene_audit
 
 VERSION = 9
@@ -23,7 +24,7 @@ def settings(shot):
     config = shot.get("visual_audit", {})
     if not isinstance(config, dict):
         raise core.WorkflowError("visual_audit must be an object")
-    unknown = set(config) - {"mode", "scene", "scene_id", "occlusion", "prop", "foot", "contact", *DEFAULTS}
+    unknown = set(config) - {"mode", "scene", "scene_id", "opening_frame", "occlusion", "prop", "foot", "contact", *DEFAULTS}
     if unknown:
         raise core.WorkflowError("Unknown visual_audit fields: " + ", ".join(sorted(unknown)))
     mode = config.get("mode", "auto")
@@ -323,6 +324,37 @@ def evaluate(config, motion, changes, borders=None):
             "frames": count, "mode": mode, "missing": missing, "end_scale": scales, "findings": issues}
 
 
+def opening_frame_reference(directory, shot):
+    """Resolve an optional approved opening keyframe declared on visual_audit or references."""
+    explicit = (shot.get("visual_audit") or {}).get("opening_frame")
+    candidate = None
+    if isinstance(explicit, str) and explicit.strip():
+        candidate = {"file": explicit.strip()}
+    elif isinstance(explicit, dict) and isinstance(explicit.get("file"), str) and explicit["file"].strip():
+        candidate = dict(explicit)
+    elif explicit is not None:
+        raise core.WorkflowError("visual_audit.opening_frame must be a path or object with file")
+    if candidate is None:
+        for ref in shot.get("references") or []:
+            if not isinstance(ref, dict) or not isinstance(ref.get("file"), str) or not ref["file"].strip():
+                continue
+            marker = ref.get("slot") or ref.get("role") or ref.get("kind") or ref.get("usage")
+            if marker == "first_frame":
+                candidate = dict(ref)
+                break
+    if candidate is None:
+        return None
+    resolved = Path(candidate["file"])
+    if not resolved.is_absolute():
+        resolved = (directory / resolved).resolve()
+    if not resolved.is_file():
+        raise core.WorkflowError("Missing opening frame reference: " + str(resolved))
+    sha = core.sha256(resolved)
+    if candidate.get("sha256") and candidate["sha256"] != sha:
+        raise core.WorkflowError("Opening frame reference hash mismatch: " + str(resolved))
+    return {"file": str(resolved), "sha256": sha}
+
+
 def audit(directory, path, checksum, shot, *, state=None, episode=None):
     """A content-addressed report shared only by identical bytes and measurement rules."""
     path = Path(path)
@@ -330,7 +362,10 @@ def audit(directory, path, checksum, shot, *, state=None, episode=None):
         raise core.WorkflowError("Visual audit source changed")
     config = settings(shot)
     plates = scene_audit.references(directory, state or {}, episode, shot)
+    opening_ref = opening_frame_reference(directory, shot)
     spec = {"version": VERSION, "sha256": checksum, "config": config, "plates": plates}
+    if opening_ref is not None:
+        spec["opening_frame"] = opening_ref
     key = hashlib.sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest()
     folder = directory / "role-work" / "visual-audit"
     folder.mkdir(parents=True, exist_ok=True)
@@ -345,6 +380,11 @@ def audit(directory, path, checksum, shot, *, state=None, episode=None):
             board = summary["evidence"]["board"]
             if not Path(board["file"]).is_file() or core.sha256(Path(board["file"])) != board["sha256"]:
                 summary = None
+        if summary is not None and opening_ref is not None:
+            sbs = (summary.get("opening_frame") or {}).get("side_by_side")
+            if (not sbs or not Path(sbs).is_file()
+                    or core.sha256(Path(sbs)) != summary["opening_frame"].get("side_by_side_sha256")):
+                summary = None
     if summary is None:
         motion, changes, borders = decode(path, config)
         summary = evaluate(config, motion, changes, borders)
@@ -357,6 +397,21 @@ def audit(directory, path, checksum, shot, *, state=None, episode=None):
             summary["missing"].append("scene")
             if summary["status"] == "clear":
                 summary["status"] = "limited"
+        if opening_ref is not None:
+            sbs_path = folder / (key + ".f0.png")
+            f0_result = opening_frame_audit.compare_opening_frame(
+                opening_ref["file"], path, frame_index=0, side_by_side_path=sbs_path,
+            )
+            summary["opening_frame"] = f0_result
+            summary["opening_frame_status"] = f0_result["status"]
+            if not f0_result["passed"]:
+                summary["status"] = "review"
+                detail = "; ".join(f0_result["reasons"])
+                summary["findings"].append({
+                    "code": "opening_frame_mismatch",
+                    "frames": [0, 1],
+                    "advice": "第0帧与批准首帧偏差过大（{}），核查是否误用m2v裁切、丢道具或光色跳变。".format(detail),
+                })
         if plates or summary["findings"]:
             extra = set()
             for finding in summary["findings"]:
