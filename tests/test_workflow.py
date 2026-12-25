@@ -106,9 +106,14 @@ class WorkflowTests(unittest.TestCase):
         shot, state, record = self.saved_run()
         calls = []
 
+        record["generation"] = workflow.generation({"generation": {"mode": "t2v"}})
         def response(command, **kwargs):
             args = command[4:]
             calls.append(args)
+            if args[:2] == ["node", "show"]:
+                return Mock(returncode=0, stdout=json.dumps({"schemaVersion": "2", "ok": True, "data": {
+                    "nodes": [{"result": "FOUND", "node": {"nodeId": record["node_id"],
+                                "type": "video", "generation": {"mode": "t2v"}}}]}}))
             if args[:2] == ["node", "confirm"]:
                 data = {"creditConfirmationToken": "ephemeral-test-token", "creditCeiling": 3}
                 payload = {"schemaVersion": "2", "ok": True, "data": data}
@@ -276,6 +281,8 @@ class WorkflowTests(unittest.TestCase):
                 "totalMaxCredits": 4, "confirmable": True, "confirmationRequired": True}),
             (["node", "confirm"] + project + node + ["--credit-ceiling", "4"], {
                 "creditConfirmationToken": "ephemeral-test-token", "creditCeiling": 4}),
+            (["node", "show"] + project + node, {"nodes": [{"result": "FOUND", "node": {
+                "nodeId": record["node_id"], "type": "video", "generation": settings}}]}),
             (["node", "run"] + project + node + ["--submit-id", submit_id, "--credit-token", "ephemeral-test-token"], {
                 "items": [{"nodeId": record["node_id"], "submitId": submit_id, "state": "ACCEPTED", "resources": []}]}),
             (status, {"operationRef": submit_id, "state": "running", "resources": [],

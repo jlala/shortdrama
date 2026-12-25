@@ -9,6 +9,7 @@ import uuid
 
 from shortdrama.core import production as media
 from shortdrama.core import workflow as core
+from shortdrama.platform import video_models
 
 Error = core.WorkflowError
 
@@ -104,12 +105,33 @@ def same_generation(observed, expected):
     return isinstance(observed, dict) and canonical(observed) == canonical(expected)
 
 
-def verified_quote(directory, project_id, team_id, expected, keys=None):
+def validate_models(directory, team_id, requests, media_kinds=None):
+    specs = {}
+    for index, request in enumerate(requests):
+        model = request.get("modelId")
+        if not isinstance(model, str) or not model:
+            raise Error("Missing short-drama model ID")
+        if model not in specs:
+            response = call(directory, None, team_id, ["model", "describe", model])
+            spec = response.get("data")
+            if not isinstance(spec, dict) or spec.get("team_id", team_id) != team_id:
+                raise Error("Missing model description or wrong team")
+            specs[model] = spec
+        video_models.novel(specs[model], request, media_kinds[index] if media_kinds else None)
+    return specs
+
+
+def verified_quote(directory, project_id, team_id, expected, keys=None, *, specs=None):
     """Read the exact idle nodes before asking for a non-generating, per-node price."""
     nodes = list(expected)
     if not 1 <= len(nodes) <= 100 or any(not isinstance(v, str) or not re.fullmatch(r"[0-9]+", v) for v in nodes):
         raise Error("Expected 1–100 distinct video node IDs")
     flags = [arg for node in nodes for arg in ("--node-id", node)]
+    if specs is None:
+        validate_models(directory, team_id, expected.values())
+    else:
+        for request in expected.values():
+            video_models.novel(specs[request["modelId"]], request)
     observed = read_video_nodes(directory, project_id, team_id, nodes, keys)
     for node, request in expected.items():
         remote = observed[node]
@@ -420,7 +442,7 @@ def resume(directory, state, key):
         if file.is_file() and core.sha256(file) == rec["sha256"]:
             if rec.get("settlement_pending"):
                 # The media is already on disk. Query the original bill without downloading it again.
-                reply = call(directory, None, rec["team_id"], ["query-result", "--thread-id", rec["thread_id"], "--run-id", run])
+                reply = call(directory, None, rec["team_id"], ["query-result", "--no-canvas", "--thread-id", rec["thread_id"], "--run-id", run])
                 data = reply.get("data") or {}
                 if (reply["context"].get("command") != "query-result" or not isinstance(data, dict)
                         or data.get("run_id") != run or data.get("thread_id") != rec["thread_id"]

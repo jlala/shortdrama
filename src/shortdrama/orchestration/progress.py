@@ -50,6 +50,24 @@ def revisions(state, ep, sheet, items):
     return result
 
 
+def summary_sheet(directory, project, ep, named):
+    """Legacy id-only sheets can be indexed, never submitted or accepted as current work."""
+    raw = core.read_json(core.episode_path(directory, ep if named else None))
+    shots = raw.get("shots")
+    if (raw.get("episode_id") == ep and raw.get("project_id") == project["project_id"]
+            and isinstance(shots, list) and shots and all(
+                isinstance(s, dict) and "shot_id" not in s and "revision" not in s
+                and isinstance(s.get("id"), str) and s["id"].count("@") == 1 for s in shots)):
+        keys = [s["id"] for s in shots]
+        for key in keys:
+            for value in key.split("@"):
+                core.identifier(value, "legacy shot")
+        if len(set(keys)) != len(keys) or set(keys) != set(raw.get("edit_order", [])):
+            raise core.WorkflowError("Ambiguous legacy shot order")
+        return dict(raw, shots=[dict(shot_id=k.split("@")[0], revision=k.split("@")[1]) for k in keys]), True
+    return core.validate_inputs(project, raw, ep if named else None)[1], False
+
+
 def summary(directory, project, state, episode_id, final_status):
     named = {p.stem for p in (directory / "shots").glob("*.json")}
     episodes = named | set(state.get("role_workflows", {})) | set(state.get("finals", {}))
@@ -83,14 +101,21 @@ def summary(directory, project, state, episode_id, final_status):
             sheet = {"episode_id": ep}
             items = {}
             if ep in named or ep == root_id:
-                _, sheet = core.load_inputs(directory, ep if ep in named else None)
-                plan = scheduling.build_plan(directory, project, sheet, state)
-                items = {item["shot"]: item for item in plan["items"]}
-                row["progress"] = counts(plan)
-                for key, item in items.items():
-                    if item["reasons"]:
-                        row["issues"].append(key + " · " + " / ".join(item["reasons"]))
-                row["ready"] = plan["ready"]
+                sheet, legacy = summary_sheet(directory, project, ep, ep in named)
+                if legacy:
+                    row["issues"].append("旧版合并镜号，仅展示索引。排拍前需转换分镜并复核。")
+                    items = {k: {"status": "legacy"} for k in sheet["edit_order"]}
+                    row["ready"] = []
+                else:
+                    plan = scheduling.build_plan(directory, project, sheet, state)
+                    items = {item["shot"]: item for item in plan["items"]}
+                    row["progress"] = counts(plan)
+                    for key, item in items.items():
+                        if item["reasons"]:
+                            row["issues"].append(key + " · " + " / ".join(item["reasons"]))
+                    row["ready"] = plan["ready"]
+            row["master_candidates"] = [item["details"] for item in
+                                        state.get("master_candidates", {}).get(ep, {}).values()]
             row["production_policy"] = policy.resolve(state, sheet)
             row["role_versions"] = [
                 {"role": r.get("role"), "id": r.get("id"), "snapshot": r.get("snapshot"),

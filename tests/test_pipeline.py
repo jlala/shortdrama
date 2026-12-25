@@ -54,6 +54,9 @@ class PipelineTests(unittest.TestCase):
     def platform(self, directory, project_id, team_id, args, partial=False):
         ids = [args[i + 1] for i, arg in enumerate(args) if arg == "--node-id"]
         cmd = " ".join(args[:2])
+        if cmd == "model describe":
+            return self.envelope(cmd, [], type="video", modelId=args[2], durations={"min": 1, "max": 30},
+                                 resolutions=["720p"], usages=["reference", "firstFrame", "lastFrame"], referenceLimits={"total": 10})
         self.calls.append((cmd, ids))
         if cmd == "node list":
             assert "--node-id" not in args
@@ -665,10 +668,43 @@ class PipelineTests(unittest.TestCase):
         self.cli("--episode","E02","pin-final","--file",str(delivery/"video.mp4"),"--version","v02","--note","new cut")
         self.assertNotIn("A@v01", self.cli("plan")["ready"])
         self.assertEqual(core.read_json(self.root/"shots.json")["episode_id"], "E01")
+        if "ass" in media.video_filters(ffmpeg):
+            self.check_lettered(delivery)
+
         first["action"] = "changed upstream"
         media.write_json(path,sheet)
         plan = self.cli("--episode","E02","plan")
         self.assertEqual([i["status"] for i in plan["items"]], ["recheck","waiting"])
+
+    def check_lettered(self, delivery):
+        cards = self.root / "cards.ass"
+        cards.write_text("""[Script Info]
+ScriptType: v4.00+
+PlayResX: 96
+PlayResY: 64
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Sub,Source Han Sans SC,18,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,1,0,2,0,0,0,1
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:00.75,Sub,,0,0,0,,HELLO
+""")
+        args = ("--episode", "E02", "assemble", "--size", "96x64", "--cards", "cards.ass")
+        item = self.cli(*args)
+        self.assertEqual(item, self.cli(*args))
+        self.assertIn("HELLO", Path(item["subtitles"]).read_text())
+        video = Path(item["video"])
+        self.assertEqual(media.packet_track(delivery/"video.mp4", "audio"), media.packet_track(video, "audio"))
+        self.assertNotEqual(media.packet_track(delivery/"video.mp4", "video"), media.packet_track(video, "video"))
+        pin = ("--episode", "E02", "pin-final", "--file", str(video), "--version", "v03", "--note", "approved")
+        result = self.cli(*pin)
+        self.assertEqual(self.cli(*pin)["sha256"], result["sha256"])
+        self.assertTrue(self.cli("--episode", "E02", "verify-final")["passed_checks"])
+        archive = Path(result["file"]).parent
+        self.assertEqual(core.sha256(archive/"tail.png"), result["tail_sha256"])
+        self.assertEqual(core.read_json(archive/"handoff.json")["video"]["sha256"], item["video_sha256"])
+        (archive/"cards.ass").write_text("changed")
+        self.assertFalse(self.cli("overview")["finals"]["E02"]["verified"])
 
     def test_native_settlement_keeps_reserve_until_final_refund_and_ignores_repeats(self):
         with patch("shortdrama.platform.novel_batch.call", side_effect=self.platform):

@@ -2,10 +2,54 @@
 from bisect import bisect_right
 from html import escape
 import math
+import re
 
 from shortdrama.core import production as media
 from shortdrama.core.workflow import WorkflowError
 from shortdrama.media import dialogue_audit
+
+LONG_TAKE_PREFIX = "seedance_2.6_flash"
+DIM_OR_SLOW_TERMS = ("天光略沉", "香烟渐细", "渐暗", "压暗", "冷灰", "缓缓", "停半拍", "留出停顿")
+NEGATED_PREFIX = ("不", "无", "绝不", "严禁", "避免", "勿", "禁用", "删除", "去掉")
+TEXT_CLOSEUP_TERMS = ("度牒", "榜文", "书信", "匾额", "字特写", "文字")
+COSTUME_CHANGE_TERMS = ("换装", "换上直裰", "换上袈裟", "换僧衣", "剃光")
+
+
+def _has_unnegated_term(text, term):
+    for match in re.finditer(re.escape(term), text):
+        prefix = text[max(0, match.start() - 4):match.start()]
+        if not any(prefix.endswith(neg) for neg in NEGATED_PREFIX):
+            return True
+    return False
+
+
+def long_take_warnings(project, scenes, details, fps):
+    """Return lightweight advisory warnings when targeting Seedance 2.6 Flash."""
+    model = str(project.get("default_video_model") or "").strip().lower()
+    if not model.startswith(LONG_TAKE_PREFIX):
+        return []
+    warnings = []
+    if details["beat_count"] > 12:
+        warnings.append(f"共 {details['beat_count']} 个节拍，偏碎；建议合并同机位连续表演（Seedance 2.6 Flash 推荐 6–9 镜/集）")
+    for scene in scenes:
+        i = scene.get("scene")
+        blocking = str(scene.get("blocking") or "")
+        for j, beat in enumerate(scene.get("av_beats", []), 1):
+            pic = str(beat.get("picture") or "")
+            snd = str(beat.get("sound") or "")
+            combined = pic + " " + snd
+            hit = [t for t in DIM_OR_SLOW_TERMS if _has_unnegated_term(combined, t)]
+            if hit:
+                warnings.append(f"第 {i} 场第 {j} 拍含易诱发压暗/拖慢的词（{'、'.join(hit)}），建议锁死恒定光线与紧凑动作")
+            if "特写" in pic and any(t in pic for t in TEXT_CLOSEUP_TERMS):
+                if not any(ok in pic for ok in ("本地", "静态", "0 积分", "0积分")):
+                    warnings.append(f"第 {i} 场第 {j} 拍含汉字特写，建议改用本地静态定稿图轻推（0 积分，防乱码）")
+            if any(t in pic for t in COSTUME_CHANGE_TERMS):
+                if not any(ok in pic + blocking for ok in ("硬切", "新首帧", "切换为")):
+                    warnings.append(f"第 {i} 场第 {j} 拍涉及大幅造型/换装变化，建议用硬切与新首帧隔开避免融模")
+    if details.get("dialogue_overruns"):
+        warnings.append(f"仍有 {len(details['dialogue_overruns'])} 处对白估算超出，请调整节拍权重清零后再进摄影")
+    return warnings
 
 
 def cues(script):
@@ -105,4 +149,10 @@ def render(project, episode, script, direction):
         count += len(beats)
     details = {"scene_count": len(scenes), "frames": plan["total_frames"], "beat_count": count}
     details["dialogue_overruns"] = overruns
+    warnings = long_take_warnings(project, scenes, details, fps)
+    if warnings:
+        details["long_take_warnings"] = warnings
+        output.extend(["## `Seedance_2.6_flash` 长镜头自动提醒", ""])
+        output.extend(f"- {cell(w)}" for w in warnings)
+        output.append("")
     return "\n".join(output), details

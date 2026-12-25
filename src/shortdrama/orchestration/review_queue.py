@@ -174,6 +174,28 @@ def final_track_usage(state, ep, final):
     """Only a signed timeline for this exact master can attribute final screen time."""
     if not final:
         return None
+    master = state.get("master_candidates", {}).get(ep, {}).get(final["sha256"])
+    if master:
+        ref = master["files"]["timeline.json"]
+        document = core.read_json(media.verified(ref))
+        if document["video_sha256"] != final["sha256"] or document["episode_id"] != ep:
+            raise core.WorkflowError("Wrong master receipt for final track usage")
+        timeline = core.read_json(media.verified(document["timeline"]))
+        usage = {}
+        if "timeline" in timeline:
+            for cut in timeline["cuts"]:
+                start, end = cut["output_frames"]
+                for track in ("video", "audio"):
+                    part = cut[track]
+                    if part != "silence":
+                        key = timeline["sources"][part["source"]]["shot"]
+                        usage.setdefault(key, {"video": 0, "audio": 0})[track] += end - start
+        else:
+            for cut, src in zip(document["cuts"], timeline["sources"]):
+                start, end = cut["output_frames"]
+                audio = src.get("audio") or src["media"].get("audio_codec")
+                usage[cut["shot"]] = {"video": end-start, "audio": end-start if audio else 0}
+        return {"fps": document["fps"], "by_shot_frames": usage, "timeline": ref}
     flow = state.get("role_workflows", {}).get(ep, {})
     for rec in reversed(flow.get("history", [])):
         edit = rec.get("details", {})
@@ -221,7 +243,9 @@ def episode_report(directory, state, episode):
             collisions.update(keys.intersection(core.shot_key(s) for s in other.get("shots", [])))
     accounts = {}
     ambiguous = []
-    for key, op in sorted(state["operations"].items()):
+    from shortdrama.platform.canvas_ledger import charges
+
+    for key, op in sorted(charges(state), key=lambda pair: pair[0]):
         owner = op.get("episode_id") or state.get("video_nodes", {}).get(key, {}).get("episode_id")
         if (owner and owner != ep) or (not owner and key not in keys):
             continue

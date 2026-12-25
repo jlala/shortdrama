@@ -10,6 +10,9 @@ from shortdrama.media import opening_frame_audit as f0_audit
 from shortdrama.platform import dreamina_canvas as dc
 
 
+CANVAS_ID = "11111111-1111-4111-8111-111111111111"
+
+
 def _ok(data):
     return subprocess.CompletedProcess(args=[], returncode=0, stdout=json.dumps({"schemaVersion": "2", "ok": True, "data": data}), stderr="")
 
@@ -18,13 +21,18 @@ def _fail(code, msg):
     return subprocess.CompletedProcess(args=[], returncode=code, stdout=json.dumps({"schemaVersion": "2", "ok": False, "error": {"message": msg}}), stderr="")
 
 
+def _show(cmd):
+    node = dict(nodeId=cmd[cmd.index("--node-id")+1], type="video", generation={"mode": "t2v"})
+    return _ok({"nodes": [{"result": "FOUND", "node": node}]})
+
+
 class TestDreaminaCanvasAdapter(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.dir = Path(self.tmp.name)
         (self.dir / "project.json").write_text(json.dumps({
             "schema_version": "0.2",
-            "project_id": "demo-proj", "canvas_project_id": "cid",
+            "project_id": "demo-proj", "canvas_project_id": CANVAS_ID,
             "generation_authorization": {"approved": True, "approval_ref": "ok", "credit_cap": 200, "scope": ["*"]},
         }), encoding="utf-8")
 
@@ -35,11 +43,17 @@ class TestDreaminaCanvasAdapter(unittest.TestCase):
         calls = []
 
         def runner(cmd, **_kw):
+            if cmd[1:3] == ["model", "ls"]:
+                return _ok({"items": [{"model": dc.DEFAULT_VIDEO_MODEL, "modes": [
+                    {"name": "first_last_frame", "references": {"min": 1, "max": 2},
+                     "flags": [{"flag": "--duration", "min": 4, "max": 30},
+                               {"flag": "--ratio", "values": ["9:16"]},
+                               {"flag": "--resolution", "values": ["720p"]}]}]}]})
             calls.append(cmd)
             return _ok({"node": {"nodeId": "node_v1"}})
 
         res = dc.create_video_node(
-            "cid", title="S01", prompt="test", refs=["node:a"],
+            CANVAS_ID, title="S01", prompt="test", refs=["node:a"],
             mode="first_last_frame", duration=19, runner=runner, cli_bin="dc",
         )
         self.assertEqual(res["nodeId"], "node_v1")
@@ -47,13 +61,13 @@ class TestDreaminaCanvasAdapter(unittest.TestCase):
         self.assertIn("first_last_frame", calls[0])
 
         with self.assertRaises(dc.Error):
-            dc.create_video_node("cid", title="bad", prompt="p", refs=[], mode="first_last_frame", runner=runner, cli_bin="dc")
+            dc.create_video_node(CANVAS_ID, title="bad", prompt="p", refs=[], mode="first_last_frame", runner=runner, cli_bin="dc")
         with self.assertRaises(dc.Error):
-            dc.create_video_node("cid", title="bad", prompt="p", refs=["node:a", "node:b", "node:c"], mode="first_last_frame", runner=runner, cli_bin="dc")
+            dc.create_video_node(CANVAS_ID, title="bad", prompt="p", refs=["node:a", "node:b", "node:c"], mode="first_last_frame", runner=runner, cli_bin="dc")
         with self.assertRaises(dc.Error):
-            dc.create_video_node("cid", title="bad", prompt="p", refs=["node:a"], mode="t2v", runner=runner, cli_bin="dc")
+            dc.create_video_node(CANVAS_ID, title="bad", prompt="p", refs=["node:a"], mode="t2v", runner=runner, cli_bin="dc")
         with self.assertRaises(dc.Error):
-            dc.create_video_node("cid", title="bad", prompt="p", refs=["node:a"], mode="first_last_frame", duration=31, runner=runner, cli_bin="dc")
+            dc.create_video_node(CANVAS_ID, title="bad", prompt="p", refs=["node:a"], mode="first_last_frame", duration=31, runner=runner, cli_bin="dc")
 
     def test_create_audio_node_defaults_to_seed_audio_v1_omni(self):
         seen = []
@@ -63,7 +77,7 @@ class TestDreaminaCanvasAdapter(unittest.TestCase):
             return _ok({"node": {"nodeId": "node_a1"}})
 
         res = dc.create_audio_node(
-            "cid", title="dub", prompt="提辖受礼", refs=["res:r1"], runner=runner, cli_bin="dc"
+            CANVAS_ID, title="dub", prompt="提辖受礼", refs=["res:r1"], runner=runner, cli_bin="dc"
         )
         self.assertEqual(res["model"], "seed_audio_v1")
         self.assertEqual(res["scenario"], "omni-dubbing")
@@ -71,7 +85,7 @@ class TestDreaminaCanvasAdapter(unittest.TestCase):
         self.assertIn("omni-dubbing", seen[0])
 
         with self.assertRaises(dc.Error):
-            dc.create_audio_node("cid", title="tts", prompt="hi", scenario="text-reading", runner=runner, cli_bin="dc")
+            dc.create_audio_node(CANVAS_ID, title="tts", prompt="hi", scenario="text-reading", runner=runner, cli_bin="dc")
 
     def test_quote_nodes_reads_real_schema(self):
         def runner(cmd, **_kw):
@@ -86,7 +100,7 @@ class TestDreaminaCanvasAdapter(unittest.TestCase):
                 ],
             })
 
-        q = dc.quote_nodes("cid", ["n1", "n2", "n3"], runner=runner, cli_bin="dc")
+        q = dc.quote_nodes(CANVAS_ID, ["n1", "n2", "n3"], runner=runner, cli_bin="dc")
         self.assertEqual(q["totalMaxCredits"], 152)
         self.assertTrue(q["confirmable"])
         self.assertEqual(len(q["items"]), 3)
@@ -96,6 +110,8 @@ class TestDreaminaCanvasAdapter(unittest.TestCase):
 
         def runner(cmd, **_kw):
             calls.append(cmd[1:3])
+            if cmd[1:3] == ["node", "show"]:
+                return _show(cmd)
             if cmd[1:3] == ["node", "quote"]:
                 return _ok({
                     "totalMaxCredits": 152,
@@ -106,8 +122,8 @@ class TestDreaminaCanvasAdapter(unittest.TestCase):
             raise AssertionError("Should not confirm or run when quote exceeds ceiling")
 
         with self.assertRaisesRegex(dc.Error, "exceeds authorized credit_ceiling"):
-            dc.confirm_and_run_batch(self.dir, "cid", ["n1"], credit_ceiling=150, op_key="op1", runner=runner, cli_bin="dc")
-        self.assertEqual(calls, [["node", "quote"]])
+            dc.confirm_and_run_batch(self.dir, CANVAS_ID, ["n1"], credit_ceiling=150, op_key="op1", runner=runner, cli_bin="dc")
+        self.assertEqual(calls, [["node", "show"], ["node", "quote"]])
 
     def test_run_batch_redacts_tokens_and_prevents_duplicate_submit(self):
         secret = "SECRET_CONFIRM_TOKEN_12345"
@@ -115,6 +131,8 @@ class TestDreaminaCanvasAdapter(unittest.TestCase):
 
         def runner(cmd, **_kw):
             calls.append(cmd[1:3])
+            if cmd[1:3] == ["node", "show"]:
+                return _show(cmd)
             if cmd[1:3] == ["node", "quote"]:
                 return _ok({"totalMaxCredits": 12, "draftVersion": 2, "confirmable": True, "items": [{"nodeId": "n1", "maxCredits": 12}]})
             if cmd[1:3] == ["node", "confirm"]:
@@ -130,12 +148,13 @@ class TestDreaminaCanvasAdapter(unittest.TestCase):
             raise AssertionError(f"Unexpected cmd: {cmd}")
 
         rec = dc.confirm_and_run_batch(
-            self.dir, "cid", ["n1"], credit_ceiling=20, op_key="op-dup",
+            self.dir, CANVAS_ID, ["n1"], credit_ceiling=20, op_key="op-dup",
             submit_ids=["s1"], runner=runner, cli_bin="dc",
         )
         self.assertEqual(rec["phase"], "succeeded")
         self.assertEqual(rec["items"][0]["creditsAmount"], 12)
-        self.assertEqual(rec["actual_credits"], "12")
+        self.assertIsNone(rec["actual_credits"])
+        self.assertEqual(rec["precharged_credits"], "12")
         state_text = (self.dir / "state.json").read_text(encoding="utf-8")
         self.assertNotIn(secret, state_text)
         self.assertNotIn("creditConfirmationToken", state_text)
@@ -143,11 +162,13 @@ class TestDreaminaCanvasAdapter(unittest.TestCase):
         # Duplicate submit must fail cleanly without calling CLI again
         before = len(calls)
         with self.assertRaisesRegex(dc.Error, "already exists in phase succeeded"):
-            dc.confirm_and_run_batch(self.dir, "cid", ["n1"], credit_ceiling=20, op_key="op-dup", runner=runner, cli_bin="dc")
+            dc.confirm_and_run_batch(self.dir, CANVAS_ID, ["n1"], credit_ceiling=20, op_key="op-dup", runner=runner, cli_bin="dc")
         self.assertEqual(len(calls), before)
 
     def test_run_failure_marks_needs_check_for_recovery(self):
         def runner(cmd, **_kw):
+            if cmd[1:3] == ["node", "show"]:
+                return _show(cmd)
             if cmd[1:3] == ["node", "quote"]:
                 return _ok({"totalMaxCredits": 25, "draftVersion": 1, "confirmable": True, "items": [{"nodeId": "n1", "maxCredits": 25}]})
             if cmd[1:3] == ["node", "confirm"]:
@@ -157,7 +178,7 @@ class TestDreaminaCanvasAdapter(unittest.TestCase):
             raise AssertionError(f"Unexpected cmd: {cmd}")
 
         with self.assertRaises(dc.Error) as caught:
-            dc.confirm_and_run_batch(self.dir, "cid", ["n1"], credit_ceiling=25, op_key="op-fail", runner=runner, cli_bin="dc")
+            dc.confirm_and_run_batch(self.dir, CANVAS_ID, ["n1"], credit_ceiling=25, op_key="op-fail", runner=runner, cli_bin="dc")
         state = json.loads((self.dir / "state.json").read_text(encoding="utf-8"))
         self.assertEqual(state["dreamina_canvas_operations"]["op-fail"]["phase"], "needs_check")
         self.assertNotIn("tok-xyz", json.dumps(state))
@@ -165,6 +186,8 @@ class TestDreaminaCanvasAdapter(unittest.TestCase):
 
     def batch(self, ids, rows, **kwargs):
         def runner(cmd, **_kw):
+            if cmd[1:3] == ["node", "show"]:
+                return _show(cmd)
             if cmd[1:3] == ["node", "quote"]:
                 return _ok({"totalMaxCredits": 10 * len(ids), "confirmable": True,
                             "items": [{"nodeId": nid, "maxCredits": 10} for nid in ids]})
@@ -173,9 +196,11 @@ class TestDreaminaCanvasAdapter(unittest.TestCase):
                 return _ok({"creditConfirmationToken": "private-token", "creditCeiling": 10 * len(ids)})
             if cmd[1:3] == ["node", "run"]:
                 return _ok({"items": rows, "message": "echo private-token"})
+            if cmd[1:3] == ["resource", "get"]:
+                return _ok({"resourceId": cmd[3], "status": "success", "creditsAmount": 10})
             raise AssertionError(cmd[1:3])
 
-        return dc.confirm_and_run_batch(self.dir, "cid", ids, credit_ceiling=100,
+        return dc.confirm_and_run_batch(self.dir, CANVAS_ID, ids, credit_ceiling=100,
                                         submit_ids=["s" + nid for nid in ids], runner=runner, cli_bin="dc", **kwargs)
 
     def test_authorization_and_binding_before_quote(self):
@@ -189,7 +214,7 @@ class TestDreaminaCanvasAdapter(unittest.TestCase):
                 target[key] = value
                 path.write_text(json.dumps(project))
                 with self.assertRaises(dc.Error):
-                    dc.confirm_and_run_batch(self.dir, "cid", ["a"], credit_ceiling=10,
+                    dc.confirm_and_run_batch(self.dir, CANVAS_ID, ["a"], credit_ceiling=10,
                                              runner=lambda *a, **kw: self.fail("unexpected CLI call"), cli_bin="dc")
 
     def test_scoped_batch_accounts_for_workflow_and_reserves_pending_cost(self):
@@ -198,7 +223,8 @@ class TestDreaminaCanvasAdapter(unittest.TestCase):
         project["generation_authorization"]["scope"] = ["shot@v01"]
         path.write_text(json.dumps(project))
         state = core.load_state(self.dir, project)
-        state["operations"]["shot@v01"] = {"node_id": "a", "project_id": "cid", "phase": "saved"}
+        state["operations"]["shot@v01"] = {"node_id": "a", "project_id": CANVAS_ID, "phase": "saved",
+            "generation": core.generation({"generation": {"mode": "t2v"}})}
         state["operations"]["prior"] = {"actual_credits": "191"}
         core.write_state(self.dir, state)
         rows = [{"nodeId": "a", "submitId": "sa", "state": "accepted", "resources": [{"resourceId": "r"}]}]
@@ -214,7 +240,7 @@ class TestDreaminaCanvasAdapter(unittest.TestCase):
         with self.assertRaisesRegex(dc.Error, "Credit cap exceeded"):
             core.check_budget(project, state, {"shot_id": "shot", "revision": "v01"}, 1)
         with self.assertRaisesRegex(dc.Error, "already submitted"):
-            core.check_canvas_submissions(state, "cid", ["a"])
+            core.check_canvas_submissions(state, CANVAS_ID, ["a"])
 
     def test_split_or_renamed_retry_blocked_after_partial_response(self):
         rows = [{"nodeId": "a", "submitId": "sa", "state": "success", "resources": [{"resourceId": "r"}]}]
@@ -256,7 +282,7 @@ class TestDreaminaCanvasAdapter(unittest.TestCase):
             target.write_bytes(b"fake-video-bytes")
             return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
 
-        res = dc.download_resource("cid", "res-123", target, runner=runner, cli_bin="dc")
+        res = dc.download_resource(CANVAS_ID, "res-123", target, runner=runner, cli_bin="dc")
         self.assertEqual(seen[0][:4], ["dc", "resource", "download", "res-123"])
         self.assertEqual(res["size_bytes"], 16)
         self.assertTrue(res["sha256"])
@@ -270,7 +296,7 @@ class TestDreaminaCanvasAdapter(unittest.TestCase):
                 return _ok({"deleteConfirmationToken": "del-tok-99", "expiresAtMs": 123})
             return _ok({"deleted": True})
 
-        out = dc.delete_nodes("cid", ["n1", "n2"], update_id="u1", runner=runner, cli_bin="dc")
+        out = dc.delete_nodes(CANVAS_ID, ["n1", "n2"], update_id="u1", runner=runner, cli_bin="dc")
         self.assertEqual(out["deleted"], ["n1", "n2"])
         self.assertIn("del-tok-99", seen[1])
         self.assertNotIn("del-tok-99", json.dumps(out))

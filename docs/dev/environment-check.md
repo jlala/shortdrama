@@ -1,5 +1,28 @@
 # 本机环境检查
 
+## 2026-12-25 双平台工作流
+
+| 入口 | 当前版本 | 本轮核验 |
+|---|---|---|
+| `.tools/bin/dreamina-canvas` | 1.6.1 · `be699c4e` | 读取历史节点、操作、资源、视频模型与预设，运镜参数通过本地 `--dry-run` |
+| `jimeng-novel` | 1.0.24 · `91c487a4` | 读取历史节点、模型规格和原任务。`query-result --no-canvas` 的项目、节点、线程和运行号与本地记录相符 |
+| 本地剪辑 | FFmpeg、ffprobe、libass | 实片隔离复现的 2,037 帧、音频包和末帧均匹配，锁版回读通过。另测短镜拆分、非整秒音频包和附件改动 |
+
+### 升级后复测
+
+先读项目内画布 Skill 与已安装的 `jimeng-drama`。从仓库根目录运行以下命令，不需要指定作品目录。
+
+```sh
+.tools/bin/dreamina-canvas version
+jimeng-novel version
+PYTHONDONTWRITEBYTECODE=1 SHORTDRAMA_CHECK_CLI=1 python3 -m unittest tests.test_cli_contracts -v
+PYTHONDONTWRITEBYTECODE=1 SHORTDRAMA_CHECK_CLI=1 python3 -m unittest discover -s tests -t . -v
+```
+
+`tests/test_cli_contracts.py` 检查六角色的工单加载路径、关键交付项、链接和操作指南示例。设置 `SHORTDRAMA_CHECK_CLI=1` 后，另读全能画布 12 个命令、短剧画布 8 个命令的本机 schema，核对必需参数及全能画布关键返回字段。省略此变量时跳过两项本机检查，仍运行文档和模拟测试。规格删除或改名时，先核对实际命令、适配器和测试，再更新操作说明。
+
+模拟回执覆盖授权、预算、退款、同价换图、混合状态和防重复提交。线上只读与本地预演均不能代替真实付费生成或退款验证。可选动态样本测试需要 `SHORTDRAMA_MOTION_CASES`，三维导出测试需要可导入的 `bpy`。旧安装包和旧二进制已清理，下方路径仅用于追溯当时记录。
+
 ## 2026-12-04 即梦 CLI 与自动化
 
 | 工具 | 版本与实测 |
@@ -7,7 +30,7 @@
 | 全能画布 | `dreamina-canvas 1.5.1`（`c252fd2a`，macOS arm64）。已核对登录、命令规格及 3D 模型目录，文生 3D、模型上传、视频翻译通过本地 dry-run。已有视频的翻译检查返回 ready，列出 15 个目标语种。 |
 | 短剧创作 | `jimeng-novel 1.0.14`（`fe8087f6`）。已核对登录、配套 Skill、批量建卡的输入规格和官方音色目录。用已有任务的原画布、线程、运行号和空间实查了单镜积分明细。 |
 
-本次批量写入、提交中断与恢复通过模拟回执测试。真实服务的核验采用只读查询；安装包与升级前备份在 `.tools/upgrades/jimeng-2026-12-04.q4C65b/`。
+本次批量写入、提交中断与恢复通过模拟回执测试。真实服务的核验采用只读查询；当时的升级目录为 `.tools/upgrades/jimeng-2026-12-04.q4C65b/`。
 
 ## 2026-11-27 即梦 CLI 更新
 
@@ -18,7 +41,7 @@
 
 本轮对新增能力的核验限于帮助、目录和只读报价。画布归组、节点派生和深度动作迁移留待实际制作时按对应步骤验收。
 
-升级日志、旧版二进制和 Skill 备份位于 `.tools/upgrades/jimeng-2026-11-27.kdAPHa/`。旧版本的执行验证保存在下方对应记录。
+当时使用的升级目录为 `.tools/upgrades/jimeng-2026-11-27.kdAPHa/`。旧版本的执行验证保存在下方对应记录。
 
 ## 2026-11-25 即梦 CLI 升级与复核
 
@@ -93,6 +116,6 @@
 ### 2026-11-06 即梦画布CLI升级
 
 - `.tools/bin/dreamina-canvas` 已由1.2.0升级到1.3.0（commit `c6a5530a`，public / cn，macOS arm64），配套Skill更新到 `.tools/skills/dreamina-canvas-cli/`，不再使用旧的同名嵌套目录。
-- 使用官方安装器与公布的SHA256清单校验发行包；1.2.0二进制和完整Skill备份在 `.tools/upgrades/dreamina-canvas-1.3.0/backup-1.2.0/`。版本、schema差异与脱敏读取检查保存在该升级目录。
+- 使用官方安装器与公布的SHA256清单校验发行包；当时的 1.2.0 备份目录为 `.tools/upgrades/dreamina-canvas-1.3.0/backup-1.2.0/`。版本、schema差异与脱敏读取检查保存在该升级目录。
 - 本地登录及服务端账户查询正常，既有节点和产物可读；未重新登录、未更改全局PATH、未清理认证或任务恢复记录，未提交生成。
 - 响应schemaVersion变为2，新增工作流与模板命令；未执行新增工作流，旧脚本不能仅凭此次只读检查就视为全流程兼容。当前操作入口见[CLI说明](../guides/即梦画布CLI-官方说明摘要.md)。

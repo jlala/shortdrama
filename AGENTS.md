@@ -8,6 +8,7 @@
 - `src/shortdrama/stage_export.py` 是可选的 Blender 三维场基准导出入口，支持 Blender 后台脚本和独立 bpy 环境。
 - `src/shortdrama/core/`：`workflow.py`（平台适配、预算、提交、恢复、下载与选用）、`production.py`（本地导入、旁白、分镜导出、预演、粗剪与打包）。
 - `src/shortdrama/platform/`：`novel_batch.py`（短剧画布已绑定视频节点的批次执行与对账）、`canvas_assets.py`（美术定稿后的短剧画布上传、版本绑卡、回读与回执）、`canvas_video.py`（摄影分镜验收后按就绪镜头创建视频节点、回读核价与授权提交）、`image_jobs.py`（美术、摄影缺图生图工单与结果签收）。
+- 全能画布建卡、批次和恢复由 `src/shortdrama/platform/dreamina_canvas.py` 处理，`canvas_ledger.py` 区分预扣、预留和净扣，`video_models.py` 按双平台模型目录校验参数。历史连剪导入与带字版交付分别见 `src/shortdrama/media/conform.py` 和 `mastering.py`。
 - `src/shortdrama/media/`：`shot_previs.py`（宫格与动态预演）、`shot_edits.py`（单镜局部修画）、`finecut.py`（整集精剪与时间线重建）、`dialogue_audit.py` / `dialogue_edit.py` / `dialogue_asr.py`（定剪对白识别、审校与单句返修）。
 - `src/shortdrama/orchestration/`：`pipeline.py`（自动推进、实片审阅和分集交接）、`pipeline_cli.py`（命令参数）、`scheduling.py`（按依赖排拍）、`progress.py`（分集摘要与版本索引）、`policy.py`（分集制作规范）、`migration.py`（迁移副本）、`role_flow.py`（管理 `.agents/skills/` 下六个角色工单、文件验收、版本与返修）、`intake.py`（自然语言建单与路由）、`episode_handoff.py`（跨集交接与换版复核）、`review_queue.py`（单镜待审队列与对照预览）。
 - 自然语言制作请求可用 `PYTHONPATH=src python3 -m shortdrama pipeline --project-dir 项目目录 produce --brief-output "请求"` 建单并续跑，`--open-only` 只开工。美术、摄影缺图时依各自 Skill 提交生图请求并在候选返回后验收。
@@ -34,7 +35,7 @@ projects/<作品标识>/
 ├── role-work/       # 工具自动生成：角色工单快照、生图候选、画布/节点回执、精剪与交接单
 ├── outputs/         # 工具自动生成：平台下载的实片与候选素材
 ├── exports/         # 工具自动生成：预演、粗剪、内部审阅包与技术检查产物
-├── out/             # 创作者最终确认锁版的成片与归档交付
+├── out/             # 带字候选 candidate-摘要/ 与创作者确认后的 final-版本/ 分开存放
 └── state.json       # 工具维护的项目状态与台账（勿手工覆盖）
 ```
 
@@ -57,6 +58,9 @@ PYTHONPATH=src python3 -m shortdrama workflow --project-dir projects/作品目�
 # 检查实际 CLI 版本及命令契约
 .tools/bin/dreamina-canvas --version
 .tools/bin/dreamina-canvas schema
+jimeng-novel version
+# 两套 CLI 均已安装时，附加本机 schema 检查，不提交生成
+PYTHONDONTWRITEBYTECODE=1 SHORTDRAMA_CHECK_CLI=1 python3 -m unittest tests.test_cli_contracts -v
 ```
 
 测试使用 `unittest`，文件和方法采用 `test_*.py`、`test_*` 命名。修改执行逻辑时覆盖授权、预算、防重复提交和恢复；媒体修改检查实际画面、音轨、字幕与完整解码。平台调用使用 mock，不能视为真实联调；缺少媒体工具时报告跳过原因。未设固定覆盖率门槛。
@@ -112,6 +116,8 @@ Python 使用四空格、`snake_case` 和标准库；JSON 使用 UTF-8、两空�
 
 使用 `dreamina-canvas` 前读取项目内的 `.tools/skills/dreamina-canvas-cli/SKILL.md`。使用 `jimeng-novel` 整理短剧画布或处理素材时，读取已安装的 `jimeng-drama` Skill。两套 CLI 的制作入口见[新版 CLI 能力接入](docs/workflow/ai-short-drama-workflow.md#108-新版-cli-能力接入)。
 
+按[双平台制作与交付](docs/guides/即梦双平台制作与交付.md)区分全能画布 UUID、短剧画布十进制 ID 和团队。上游选图、参考顺序或运镜预设变化时停止受影响镜头，复核后再报价。全能画布的 `creditsAmount` 是预扣快照，实际净扣以最终账单为准。已下载短剧任务仅补账时用 `query-result --no-canvas`。
+
 区分当前 CLI 能力、历史核验记录和 `shortdrama.core.workflow` 的适配状态；升级二进制不代表脚本已兼容，也不自动回退其他平台。付费生成遵守已有授权范围、实际报价和预算；报价不等于批准生成。超时或受理不确定时核对原任务，使用原 ID 恢复，避免重复提交。
 
 CLI 支持的步骤由 Agent 在已授权范围内执行；CLI 缺少接口而网页支持时交由用户操作，无需重新询问是否接受人工步骤。交接前备好素材、文案和参数，一次说明项目／节点、网页入口、步骤、预期结果及需保留的 ID、链接或导出文件，合并可连续完成的操作。
@@ -139,6 +145,8 @@ CLI 支持的步骤由 Agent 在已授权范围内执行；CLI 缺少接口而�
 武打镜头先排关键姿势并做本地预演，按[武打镜头工作流](docs/workflow/ai-short-drama-workflow.md#63-武打镜头的关键姿势与本地预演)执行。打斗镜头可在关键动作适量加局部色彩、墨线和拟声，按实片接触帧对齐，保留动作轮廓和反应时间。出手顺序、次数与后果按原著及已确认分镜核对，跨镜延续的伤势随角色位置复核。
 
 对白返修先回查试拍的连续原声。局部音画修订按[工作流的检查证据](docs/workflow/ai-short-drama-workflow.md#93-agent-的检查证据)复核最终导出和前后接点，并登记素材来源、修改范围、验收结果和净扣积分。
+
+带字版由剪辑交单的 `cards` 或独立 `assemble --cards` 生成。连剪确认和带字整集确认分开登记。整集确认后按确切候选执行 `pin-final`、`verify-final` 和 `handoff`。历史连剪的 `conform` 不得替代六角色工单或单镜局修验收。
 
 整集按[定稿流程](docs/workflow/ai-short-drama-workflow.md#从试拍到整集定稿)独立交付。用 `PYTHONPATH=src python3 -m shortdrama production inspect` 核对实际时长和帧数，并在仅修画面或仅修音时分别核对保留的轨道。跨集审片单独保存，下一集从最终成片的实际末帧接续。
 

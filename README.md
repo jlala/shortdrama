@@ -4,6 +4,8 @@
 
 > **命令运行方式**：本仓库采用标准 `src/` 布局（`src/shortdrama/`），无第三方运行时依赖。在仓库根目录运行命令前附带 `PYTHONPATH=src`（或先 `export PYTHONPATH=src`），统一通过 `python3 -m shortdrama <pipeline|production|workflow> ...` 调用；在具备构建工具的环境中执行 `pip install -e .` 后也可直接使用 `shortdrama` / `shortdrama-pipeline` / `shortdrama-production` / `shortdrama-workflow`。
 
+[双平台制作与交付指南](docs/guides/即梦双平台制作与交付.md)涵盖模型选择、素材绑定、任务恢复、账单导入、连剪拆镜与带字整集锁版。两套 CLI 的参数和回执检查见[环境检查](docs/dev/environment-check.md)。
+
 ## 项目级生产入口
 
 ### 查看制作进度和历史版本
@@ -162,6 +164,10 @@ PYTHONPATH=src python3 -m shortdrama pipeline --project-dir 项目目录 --episo
 
 ### 已审镜头到整集精剪
 
+常规工单在剪辑交付 JSON 顶层填写 `cards` 和可选的 `dialogue_style`，按实际精剪时钟制作独立带字版。只有已有历史连剪、缺正式分镜且没有六角色工单时，才走 [conform 拆镜](docs/guides/即梦双平台制作与交付.md#局修与历史连剪)。旧式合并镜号可在 `summary` 中只读查阅，标记为 `legacy` 的记录不能直接排拍。
+
+通过 [assemble --cards](docs/guides/即梦双平台制作与交付.md#带字版与锁版) 登记的带字候选存入 `out/集号/candidate-摘要/`。审片及创作者整集确认后，`pin-final` 归档到 `out/集号/final-版本/`。用 `verify-final` 核实成片及附件，`handoff` 查看实际末帧与片末状态。
+
 新集运行 `advance --watch --run-roles` 时，单镜验收完毕先生成粗剪审片包，剪辑师收到包摘要和 `edit_sources` 素材清单。剪辑师按成片顺序提交各段，程序本地渲染候选 MP4、对应 SRT 和时间线，再派给审片员。同一镜头可以剪入多次，每段可以从不同条次取画面和声音。
 
 下面两段先用听者画面配说话人的原声，再切回说话人。镜号和底包摘要取自实际工单。源帧区间含起点、不含终点。
@@ -265,6 +271,8 @@ PYTHONPATH=src python3 -m shortdrama pipeline --project-dir 项目目录 --episo
 | 制作操作 | 命令 | 会得到什么 |
 |---|---|---|
 | 项目交接 | `overview` | 已确认的分集版本、文件和实际末帧，待审包、原任务号、各生成入口的净扣与占用 |
+| 恢复原任务 | `resume` | 含全能画布独立批次。逐项查询原提交号，可下载和登记结果，不重复生成。 |
+| 登记全能画布净扣 | `settle-canvas --batch 批次键 --file ledger.json` | 独立单镜改用 `--shot 镜号@版本`。只导入[逐项最终账单](docs/guides/即梦双平台制作与交付.md#恢复和结算)，预扣不充当净扣。 |
 | 查单镜积分 | `audit-credits --shot E01-SC01-SH001@v01` | 按原空间、画布、线程和运行号查本人账单，列出预扣、扣除与退还。默认查提交日（东八区），可用 `--date YYYY-MM-DD` 改查日期。此查询只读。 |
 | 从剧本开集 | `prepare --script story/E01.md` | 按时长预算生成 `shots/E01.json` 草稿。导演补景别、机位、提示词、素材引用与验收点，登记已就绪资产和接镜依据 |
 | 离线诊断 | `doctor` | 查看在剪版本、待审素材、依赖影响范围、轨道回执与锁版文件校验。无镜头表的存档集只核对成片文件 |
@@ -368,8 +376,8 @@ shortdrama/
 | [`shortdrama pipeline`](src/shortdrama/orchestration/pipeline.py) | 项目级编排、角色工单、按依赖排拍、审片队列与跨集交接。 |
 | [`shortdrama production`](src/shortdrama/core/production.py) | 本地导入、时码核算、分镜导出、预演、粗剪、检查和打包。 |
 | [`shortdrama workflow`](src/shortdrama/core/workflow.py) | 按镜头表处理平台适配、预算、提交、恢复和选用。 |
-| 即梦短剧 CLI | 本机命令 `jimeng-novel`，2026-12-10 核验为 **1.0.16**，配套 Skill 为 `jimeng-drama`。[命令与检查](#即梦短剧-cli当前入口) |
-| 即梦全能画布 CLI | 项目内命令 `.tools/bin/dreamina-canvas`，2026-12-10 核验为 **1.5.2**。[命令与检查](#即梦画布-cli当前入口) |
+| 即梦短剧 CLI | 本机命令 `jimeng-novel`，2026-12-25 核验为 **1.0.24**，配套 Skill 为 `jimeng-drama`。[命令与检查](#即梦短剧-cli当前入口) |
+| 即梦全能画布 CLI | 项目内命令 `.tools/bin/dreamina-canvas`，2026-12-25 核验为 **1.6.1**。[命令与检查](#即梦画布-cli当前入口) |
 
 本地制作工具使用 Python 3.9+ 标准库。媒体处理需要 `ffmpeg` 和 `ffprobe`，macOS 临时旁白使用系统 `say`。
 
@@ -460,7 +468,7 @@ PYTHONPATH=src python3 -m shortdrama production audit --kind comic /absolute/pat
 
 ## 即梦画布 CLI：当前入口
 
-当前独立工具为 `.tools/bin/dreamina-canvas` **1.5.2**（public / cn）。先查实际版本、命令契约、认证与模型目录：
+当前独立工具为 `.tools/bin/dreamina-canvas` **1.6.1**（public / cn）。先查实际版本、命令契约、认证与模型目录：
 
 ```bash
 .tools/bin/dreamina-canvas --version
@@ -472,6 +480,8 @@ PYTHONPATH=src python3 -m shortdrama production audit --kind comic /absolute/pat
 .tools/bin/dreamina-canvas voice ls --count 5
 ```
 
+当前适配器支持 `canvas presets`、`create-video` 的运镜与风格参数、`upload --as-node`、`link` 和 `recreate-inspect`。复刻入口只做资格检查。实际执行和核验范围见[全能画布说明](docs/guides/即梦画布CLI-官方说明摘要.md)。
+
 2026-12-04 已核对 1.5.1 的命令规格、3D 模型目录，以及 3D 建卡、模型上传和视频翻译的本地参数预检。1.4.2 的历史执行核验覆盖既有节点读回、报价结构及视频编辑 `--dry-run`。可确认报价、按原提交 ID 查询和下载的证据记录在相应版本条目中。[当前 CLI 说明](docs/guides/即梦画布CLI-官方说明摘要.md) · [逐项核验](docs/evidence/即梦网页功能与CLI逐项核验-2026-10-31.md)
 
 - 2026-10-31，画布 CLI 1.2.0 核验覆盖素材下载和导演台本地截图、MP4 导出。账户余额查询、单首帧模式及显式模型配音以当前 CLI 说明及核验报告为准。
@@ -482,7 +492,7 @@ PYTHONPATH=src python3 -m shortdrama production audit --kind comic /absolute/pat
 
 ## 即梦短剧 CLI：当前入口
 
-`jimeng-novel` **1.0.16** 供短剧目录和分集自动化调用。美术定稿后批量绑定角色、场景和道具图，镜头预演通过后按完整生成配置批量建卡，回读核对首尾帧、参考顺序和报价。`shortdrama.core.workflow` 的画布适配器使用 `dreamina-canvas`。
+`jimeng-novel` **1.0.24** 供短剧目录和分集自动化调用。美术定稿后批量绑定角色、场景和道具图，镜头预演通过后按完整生成配置批量建卡，回读核对首尾帧、参考顺序和报价。`shortdrama.core.workflow` 的画布适配器使用 `dreamina-canvas`。
 
 ```bash
 jimeng-novel version
@@ -490,9 +500,10 @@ jimeng-novel status
 jimeng-novel schema get --command 'node create'
 jimeng-novel schema get --command 'node batch'
 jimeng-novel model list --type video
+jimeng-novel model describe Seedance_2.6_flash
 ```
 
-在已绑定画布的短剧目录，用 `jimeng-novel node list --key "<镜头 key>" --config` 回读配置，用 `jimeng-novel credit estimate --key "<镜头 key>"` 查询报价，两项均已在 1.0.11 用既有节点复核。新版可指定 HTTPS 素材直链，并为支持的模型显式设置同步音频。用 `jimeng-novel model describe "<模型 ID>"` 查 `supportsGenerateAudio`，参数与验证范围见[短剧画布工作流](docs/workflow/ai-short-drama-workflow.md#108-新版-cli-能力接入)。
+短剧画布沿用原团队、项目、节点和线程身份。已下载任务的待结算查询用 `query-result --no-canvas`，正常取片仍用 `node result`。在已绑定画布的短剧目录，用 `jimeng-novel node list --key "<镜头 key>" --config` 回读配置，用 `jimeng-novel credit estimate --key "<镜头 key>"` 查询报价，两项均已在 1.0.11 用既有节点复核。新版可指定 HTTPS 素材直链，并为支持的模型显式设置同步音频。用 `jimeng-novel model describe "<模型 ID>"` 查 `supportsGenerateAudio`，参数与验证范围见[短剧画布工作流](docs/workflow/ai-short-drama-workflow.md#108-新版-cli-能力接入)。
 
 ## 可灵 CLI：Kling 4.0 图生视频与全能参考
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Single-shot workflow for dreamina-canvas 1.5.1, kling-cli 0.2.3 and dreamina 1.4.21.
+"""Single-shot workflow for dreamina-canvas 1.6.1, kling-cli 0.2.3 and dreamina 1.4.21.
 
 project.json selects the platform with "generator": "dreamina" (canvas, default), "kling" or "jimeng"
 (the 即梦 dreamina CLI).
@@ -189,15 +189,9 @@ def check_generation_budget(project, state, versions, quoted):
     cap = credits(authorization.get("credit_cap"))
     amount = credits(quoted)
     occupied = Decimal("0")
-    for batch in state.get("dreamina_canvas_operations", {}).values():
-        # Older batches only recorded their authorized ceiling.
-        amount_used = batch.get("actual_credits")
-        if amount_used is None:
-            amount_used = batch.get("reserved_credits", batch.get("credit_ceiling"))
-        occupied += credits(amount_used)
-    for record in state["operations"].values():
-        if not isinstance(record, dict):
-            raise WorkflowError("Invalid operation record")
+    from shortdrama.platform.canvas_ledger import charges
+
+    for _, record in charges(state):
         actual = record.get("actual_credits")
         reserved = record.get("reserved_credits")
         if actual is not None:
@@ -258,7 +252,7 @@ def call_cli(directory, arguments):
     environment["DREAMINA_CANVAS_STATE_DIR"] = str(journal.resolve())
     try:
         result = subprocess.run([cli_path(), "--format", "json", "--non-interactive"] + arguments,
-            capture_output=True, text=True, env=environment, timeout=60)
+            capture_output=True, text=True, env=environment, timeout=300 if arguments[:2] == ["resource", "download"] else 60)
         # The CLI can write JSON failure envelopes to stderr.
         payload = json.loads(result.stdout.strip() or result.stderr.strip())
     except (subprocess.TimeoutExpired, OSError, ValueError) as exc:
@@ -313,6 +307,9 @@ def generation(node):
         raise WorkflowError("Node has no readable generation settings")
     result = {key: value.get(key) for key in
         ("mode", "prompt", "model", "ratio", "resolution", "durationSeconds", "outputCount")}
+    for field in ("toolSelections", "width", "height"):
+        if value.get(field):
+            result[field] = value[field]
     result["references"] = [{"kind": ref.get("kind"), "id": ref.get("id")}
                             for ref in value.get("references", [])]
     return result
@@ -331,6 +328,8 @@ def read_node(directory, record, media_type="video", *, allow_missing=False):
     if (item.get("result") != "FOUND" or not isinstance(node, dict)
             or item.get("nodeId", record["node_id"]) != record["node_id"]):
         raise WorkflowError("Saved node cannot be authoritatively read")
+    if node.get("projectId", record["project_id"]) != record["project_id"]:
+        raise WorkflowError("Read-back canvas identity differs from the requested project")
     if node.get("nodeId") != record["node_id"] or node.get("type") != media_type:
         raise WorkflowError("Read-back node identity/type differs from the requested media")
     return node
@@ -411,7 +410,8 @@ def save_shot(directory, project, state, shot):
         raise WorkflowError("Choose at least one actual image reference")
     if request["mode"] == "first_last_frame" and len(inputs["references"]) not in (1, 2):
         raise WorkflowError("first_last_frame requires one or two ordered image references")
-    extra = set(request) - {"mode", "prompt", "model", "duration", "ratio", "resolution"}
+    from shortdrama.platform import video_models
+    extra = set(request) - {"mode", "prompt", "model", "duration", "ratio", "resolution"} - set(video_models.PRESETS)
     if extra:
         raise WorkflowError("Unsupported video_request fields: " + ", ".join(sorted(extra)))
     for field in ("prompt", "model", "duration", "ratio", "resolution"):
@@ -444,6 +444,11 @@ def save_shot(directory, project, state, shot):
                 "import_submit_id": str(uuid.uuid4()), "imported": False})
         state["operations"][key] = record
         write_state(directory, state)
+    catalogue = call_cli(directory, ["model", "ls", "--type", "video", "--refresh"])
+    request = dict(request, model=video_models.canvas(catalogue, request, ["image"] * len(inputs["references"])))
+    tools = []
+    if video_models.selections(request):
+        tools = video_models.preset_args(request, call_cli(directory, ["preset", "ls", "--refresh"]))
     for ref in record["references"]:
         if not ref["uploaded"]:
             data = call_cli(directory, ["resource", "upload", "--project-id", project_id,
@@ -467,6 +472,7 @@ def save_shot(directory, project, state, shot):
     for field in ("mode", "prompt", "model", "duration", "ratio", "resolution"):
         args.extend(["--" + field, str(request[field])])
     args.extend(["--count", "1"])
+    args.extend(tools)
     for ref in record["references"]:
         args.extend(["--ref", "node:" + ref["node_id"]])
     data = call_cli(directory, args)
@@ -479,7 +485,12 @@ def verify_saved_video(directory, state, record, request, node):
         raise WorkflowError("Video node identity/type could not be confirmed")
     refs = [{"kind": "node", "id": ref["node_id"]} for ref in record["references"]]
     expected = {k: request[k] for k in ("mode", "model", "prompt", "ratio", "resolution")}
+    from shortdrama.platform import video_models
     expected.update(durationSeconds=request["duration"], outputCount=1, references=refs)
+    if video_models.selections(request):
+        expected["toolSelections"] = video_models.selections(request)
+    if video_models.native_name(expected["model"]) == node.get("generation", {}).get("model"):
+        expected["model"] = video_models.native_name(expected["model"])
     if generation(node) != expected:
         raise WorkflowError("Saved video generation settings or ordered references differ from the shot")
     if not all(ref["id"] in node.get("upstreamNodeIds", []) for ref in refs):
@@ -490,12 +501,30 @@ def verify_saved_video(directory, state, record, request, node):
     return record
 
 
+def check_bindings(record, lookup):
+    for ref in record.get("references", []):
+        upstream = lookup(ref["node_id"])
+        selected = upstream.get("currentResourceId")
+        if not selected:
+            ids = [r.get("resourceId") for r in upstream.get("resources", [])]
+            if len(ids) == 1:
+                selected = ids[0]
+        if not selected or selected != ref.get("resource_id"):
+            raise WorkflowError("Upstream resource changed or ambiguous; recheck the shot")
+
+
+def verify_live(directory, record):
+    node = read_node(directory, record)
+    if generation(node) != record["generation"]:
+        raise WorkflowError("Canvas settings changed; review and save a new shot revision")
+    check_bindings(record, lambda nid: read_node(directory, dict(record, node_id=nid), "image"))
+
+
 def quote_shot(directory, state, shot):
     record = current_record(directory, state, shot)
     if record["phase"] not in ("saved", "quoted"):
         raise WorkflowError("Already submitted or uncertain; use resume, never quote-and-run again")
-    if generation(read_node(directory, record)) != record["generation"]:
-        raise WorkflowError("Canvas settings changed; review and save a new shot revision")
+    verify_live(directory, record)
     data = call_cli(directory, ["node", "quote", "--project-id", record["project_id"],
                               "--node-id", record["node_id"]])
     items = data.get("items")
@@ -506,7 +535,7 @@ def quote_shot(directory, state, shot):
     amount = credits(items[0].get("maxCredits"))
     if amount != credits(data.get("totalMaxCredits")) or amount != amount.to_integral_value():
         raise WorkflowError("Quote is not a complete single-node integer-credit total")
-    record.update(phase="quoted", quote_credits=str(amount), quoted_at=timestamp())
+    record.update(phase="quoted", quote_credits=str(amount), quoted_at=timestamp(), draft_version=data.get("draftVersion"))
     write_state(directory, state)
     return record
 
@@ -536,6 +565,8 @@ def run_shot(directory, project, state, shot):
     token = approval.get("creditConfirmationToken")
     if not isinstance(token, str) or not token or credits(approval.get("creditCeiling")) != ceiling:
         raise WorkflowError("No valid confirmation for the exact credit ceiling")
+    recheck_single(directory, project, state, shot, record, ceiling)
+    verify_live(directory, record)
     recheck_single(directory, project, state, shot, record, ceiling)
     record.update(phase="submitting", submit_id=str(uuid.uuid4()), reserved_credits=str(ceiling),
                   authorization_ref=project["generation_authorization"]["approval_ref"])
@@ -573,9 +604,11 @@ def audit_download(directory, state, record, *, fresh=False):
     return record
 
 
-def resume_shot(directory, state, shot):
+def resume_shot(directory, state, shot, *, batch_item=None):
     # Recovery remains available when inputs changed: never create a new submission.
-    record = state["operations"].get(shot_key(shot))
+    record = batch_item if batch_item is not None else state["operations"].get(shot_key(shot))
+    if batch_item is None and record and record.get("canvas_batch"):
+        batch_item = record
     if not isinstance(record, dict) or not record.get("submit_id"):
         raise WorkflowError("No original submit_id; inspect the canvas before taking further action")
     if record.get("phase") == "downloaded":
@@ -586,6 +619,10 @@ def resume_shot(directory, state, shot):
                                "--project-id", record["project_id"]])
     if data.get("operationRef") != record["submit_id"]:
         raise WorkflowError("Operation identity differs from the original submission")
+    if batch_item is not None and (
+            data.get("nodeId", record["node_id"]) != record["node_id"]
+            or data.get("projectId", record["project_id"]) != record["project_id"]):
+        raise WorkflowError("Operation node changed")
     resources = data.get("resources")
     record["operation_state"] = data.get("state")
     record["submission_state"] = (data.get("submission") or {}).get("state")
@@ -599,16 +636,27 @@ def resume_shot(directory, state, shot):
     resource_id = public_resource_id(resources[0].get("resourceId"))
     resource = call_cli(directory, ["resource", "get", resource_id, "--project-id", record["project_id"]])
     # Resource lookup reports `success` in v1.3.0. Older responses may use `succeeded`.
-    if (resource.get("resourceId") != resource_id or resource.get("type") != "video"
+    kind = resource.get("type")
+    if resource.get("projectId", record["project_id"]) != record["project_id"]:
+        raise WorkflowError("Resource belongs to another project")
+    if (batch_item is not None and (kind not in ("video", "audio", "image")
+            or record.get("media_type", kind) != kind or record.get("resource_id", resource_id) != resource_id)):
+        raise WorkflowError("Batch result differs from expected media")
+    if batch_item is not None:
+        record["media_type"] = kind
+    if (resource.get("resourceId") != resource_id or (batch_item is None and kind != "video")
             or str(resource.get("status", "")).lower() not in ("success", "succeeded")):
         raise WorkflowError("Resource identity/type/success state could not be confirmed")
     record.update(phase="ready", resource_id=resource_id)
     write_state(directory, state)
     output_dir = directory / "outputs" / shot_key(shot)
     output_dir.mkdir(parents=True, exist_ok=True)
-    extension = resources[0].get("format", "").lower()
+    extension = str(resources[0].get("format") or "").lower()
     if extension not in ("mp4", "mov", "webm", "mkv", "avi"):
         extension = "video"
+    if batch_item is not None and kind != "video":
+        fmt = str(resources[0].get("format") or "").lower()
+        extension = fmt if fmt in ("mp3", "wav", "m4a", "png", "webp", "jpg", "jpeg") else kind
     destination = output_dir / (resource_id + "." + extension)
     if destination.exists():
         # Preserve an unverified/interrupted download; never overwrite a previous file.
@@ -622,9 +670,19 @@ def resume_shot(directory, state, shot):
     checksum = sha256(destination)
     if checksum != download.get("sha256"):
         raise WorkflowError("Downloaded file checksum differs from the CLI result")
+    if batch_item is not None:
+        from shortdrama.core import production
+        inspection = production.inspect_media(destination, kind, decode=True, count_frames=kind == "video")
+        if inspection["sha256"] != checksum:
+            raise WorkflowError("Batch media changed during inspection")
+        record.update(video_frames=inspection.get("video_frames"), duration=inspection["duration"],
+                      audio_codec=inspection["audio_codec"])
     record.setdefault("downloaded_at", timestamp())
     record.update(phase="downloaded", file=str(destination.resolve()), sha256=checksum,
                   size=destination.stat().st_size, playback_review="pending")
+    if kind != "video":
+        write_state(directory, state)
+        return record
     return audit_download(directory, state, record, fresh=True)
 
 

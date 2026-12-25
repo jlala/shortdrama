@@ -32,7 +32,11 @@ class Canvas:
             return args[args.index(name) + 1]
         canvas = option("--project-id") if "--project-id" in args else None
         team = option("--team-id") if "--team-id" in args else "0"
-        if command == "node list":
+        if command == "model describe":
+            data = dict(type="video", modelId=args[2], resolutions=["720p"], ratios=["9:16"],
+                        durations=dict(min=1, max=30), usages=["firstFrame", "lastFrame", "reference"],
+                        referenceLimits=dict(total=20, image=10))
+        elif command == "node list":
             canvas = canvas or "123"
             assert "--node-id" not in args
             keys = [args[i+1] for i, flag in enumerate(args) if flag == "--key"]

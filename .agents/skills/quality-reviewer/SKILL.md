@@ -31,11 +31,17 @@ description: 按总导演给定的范围审查 shortdrama 单镜、整集或单�
 
 ## 审查与交付
 
-单镜按原速观看、试听，有遮挡或道具交接时从起势逐帧检查到下一镜重新可辨。用既有 `PYTHONPATH=src python3 -m shortdrama pipeline review` 登记 `approve` 或 `revise`、源文件半开帧区间和具体依据。任务单列出的每镜可单独放行。
+单镜按原速观看、试听，有遮挡或道具交接时从起势逐帧检查到下一镜重新可辨。独立验收时用 `PYTHONPATH=src python3 -m shortdrama pipeline --project-dir 项目目录 --episode 集号 review`，按实际镜号和版本登记 `approve` 或 `revise`、源文件半开帧区间和具体依据。任务单列出的每镜可单独放行。
 
 在 `shot_review` 工单中只对实际看过的那一条候选作决定，核对镜号、文件哈希与已有的原任务号、帧数。通过时写成片实际保留范围；退回时写问题所在范围、发生了什么、希望怎样修。某条拍摄只有声音或画面的一段值得保留时，在同一决定附 `usable_tracks`。每项填 `track`（`audio` 或 `video`）、源文件 `start_frame`、`end_frame` 和 `note`，说明实际听到或看到的依据。整体退修与单轨选用可同时记录；仅留音频的缺陷候选按[空景与运镜复核](../../../docs/workflow/ai-short-drama-workflow.md#空景与运镜复核)显式停用画面接续，画面合格仅单句错音时按[检查证据](../../../docs/workflow/ai-short-drama-workflow.md#93-agent-的检查证据)优先判给 `film-editor` 修音而非重拍。其他镜头可分别完成审片。需要补看或补听时记录缺项。
 
 整集原速连看，另查关键剪点、台词归属、字幕时点、尾帧与技术导出。精剪候选的 `timeline.json` 列出每段的 `output_frames` 和独立音画来源。反应镜重复剪入时分别看两次入点和出点，异源对白在成片上对听前后句，退修位置用成片帧定位。交 JSON，含 `video_sha256`、`decision`（pass 或 revise）、`checks`（story、picture、sound、continuity、delivery 五项，每项写实际检查的位置、方法和观察）、`findings` 数组。每项问题注明 `owner`（五个制作角色之一）、`location`（镜号和帧段或时码）、`issue`、`fix`。例如前镜放稳道具后下镜又悬空，应注明两个剪点、受影响的手和道具，以及需要重查的版本。
+
+### 带字候选复核
+
+用 `candidate.video_sha256` 锁定正在看的导出文件。带字版 `timeline.json` 的 `cuts` 给出源帧和成片帧段；独立音轨、借声或重复剪入须沿 `timeline.file` 回查底版。检查 `checks.audio_copy.matches` 与实际听感，核对片头、时地卡、名牌和对白是否遮挡动作、有无双层字幕、漏句或错位。连续播放局修前后接点，再核字幕与片末实际保留帧。
+
+退修写清成片帧号、对应源镜和应保留的轨道。审片通过后等待创作者明确确认该整集版本；连剪确认不自动延伸到加字版。定稿由总导演执行 `pin-final` 和 `verify-final`，按[带字版交付](../../../docs/guides/即梦双平台制作与交付.md#带字版与锁版)核对归档与交接。预扣与净扣分开列，未结算的费用保留待核。
 
 ## 给下一集的片末状态
 

@@ -11,7 +11,7 @@ import uuid
 from shortdrama.core import portable, production as media
 from shortdrama.core import workflow as core
 from shortdrama.media import dialogue_audit as dialogue
-from shortdrama.media import dialogue_edit, finecut, shot_edits, visual_audit
+from shortdrama.media import dialogue_edit, finecut, mastering, shot_edits, visual_audit
 from shortdrama.orchestration import av_script, episode_handoff as handoffs, policy
 from shortdrama.paths import SKILLS_DIR
 from shortdrama.platform import canvas_assets, canvas_video, image_jobs
@@ -332,7 +332,7 @@ def task(directory, project, state, ep, repair=None, *, shot_rework=None):
     if role == "film-editor" and repair is None:
         _, sheet = core.load_inputs(directory, ep)
         packet["edit_sources"], _ = finecut.sources(sheet, state, flow["delivery"], directory)
-        packet["output"] = "交含 base_manifest_sha256、timeline（逐段音画来源和范围）、edit_notes 的精剪 JSON，或提交已有候选。"
+        packet["output"] = "交含 base_manifest_sha256、timeline（逐段音画来源和范围）、edit_notes 的精剪 JSON，或提交已有候选。可附 cards（项目内 ASS 路径）保留原声烧录，dialogue_style 默认 Sub。"
         if state.get("edit_tracks", {}).get(ep):
             packet["task_id"] = digest([token, packet["edit_sources"]])
     if role == "quality-reviewer":
@@ -496,6 +496,14 @@ def validate(directory, project, state, ep, role, path, graph_check, repair=None
         manifest = Path(delivery["directory"]) / "manifest.json"
         if data.get("base_manifest_sha256") != delivery["manifest_sha256"] or core.sha256(manifest) != delivery["manifest_sha256"]:
             raise Error("Editing candidate belongs to a different review package")
+        if data.get("cards") and "video" not in data:
+            _, sheet = core.load_inputs(directory, ep)
+            base, refs = (finecut.render(directory, project, sheet, state, delivery, data)
+                          if data.get("timeline") else (None, []))
+            details = mastering.render(directory, sheet, state, delivery, data["cards"], base=base,
+                                       source=data.get("source_master"), style=data.get("dialogue_style", "Sub"))
+            item = state["master_candidates"][ep][details["video_sha256"]]
+            return details, refs + list(item["files"].values())
         if "video" not in data or isinstance(data.get("timeline"), dict):
             _, sheet = core.load_inputs(directory, ep)
             return finecut.render(directory, project, sheet, state, delivery, data)
@@ -513,7 +521,16 @@ def validate(directory, project, state, ep, role, path, graph_check, repair=None
         if refs[0]["sha256"] != info["sha256"]:
             raise Error("Edited video changed during technical inspection")
         _, sheet = core.load_inputs(directory, ep)
-        audit = finecut.audit_candidate(directory, sheet, state, delivery, timeline, info)
+        candidate = state.get("master_candidates", {}).get(ep, {}).get(info["sha256"])
+        if candidate:
+            if (candidate["base_manifest_sha256"] != delivery["manifest_sha256"]
+                    or candidate["files"]["timeline.json"] != refs[2]
+                    or candidate["files"]["dialogue.srt"] != refs[1]):
+                raise Error("Lettered candidate does not match the registered editing package")
+            audit = mastering.audit(directory, sheet, state, candidate, info)
+            refs.append(candidate["files"]["cards.ass"])
+        else:
+            audit = finecut.audit_candidate(directory, sheet, state, delivery, timeline, info)
         finecut.require_approved_cut(audit)
         media.verified(refs[2])
         existing = {(r["file"], r["sha256"]) for r in refs}

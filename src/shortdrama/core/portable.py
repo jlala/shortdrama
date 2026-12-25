@@ -7,7 +7,7 @@ FORMAT = "relative-v1"
 PREFIX = "project://"
 FIELDS = frozenset("""
 file files source_file original_file snapshot tail receipt art_receipt quote_receipt video
-subtitles timeline brief directory original summary script still gif poses audio path board
+subtitles cards timeline brief directory original summary script still gif poses audio path board
 motion image output wav manifest end report base_file replacement_audio
 """.split())
 

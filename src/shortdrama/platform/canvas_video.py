@@ -6,7 +6,7 @@ from shortdrama.core import continuity
 from shortdrama.core import production as media
 from shortdrama.core import workflow as core
 from shortdrama.platform import canvas_assets as art
-from shortdrama.platform import novel_batch as novel
+from shortdrama.platform import novel_batch as novel, video_models
 
 Error = core.WorkflowError
 
@@ -146,6 +146,7 @@ def node_config(directory, state, shot, receipt, scope, uploads):
     key = core.shot_key(shot)
     generation = copy.deepcopy(shot["video_request"])
     generation.pop("count", None)
+    generation["modelId"] = video_models.native_name(generation.get("modelId"), novel=True)
     specs = validate_design(shot)
     by_asset = receipt["assets"] if receipt else {}
     lineage = {}
@@ -171,6 +172,7 @@ def node_config(directory, state, shot, receipt, scope, uploads):
         rid = spec["resource_id"]
         direct = [(aid, r) for aid, images in by_asset.items() for r in images
                   if checksum == r["sha256"] or rid == r["resource_id"]]
+        kind = "image"
         if direct or spec["asset_version"]:
             matching = [(aid, r) for aid, r in direct if aid in lineage and spec["asset_version"] in (None, aid)
                         and (not checksum or checksum == r["sha256"]) and (not rid or rid == r["resource_id"])]
@@ -196,13 +198,14 @@ def node_config(directory, state, shot, receipt, scope, uploads):
             types = ("image", "audio", "video") if spec["usage"] == "reference" else ("image",)
             if item.get("assetId") != rid or item.get("status") != "ready" or item.get("type") not in types:
                 raise Error(key + ": unverified remote reference")
+            kind = item["type"]
         else:
             raise Error(key + ": missing reference file or resource")
         ref = {"usage": spec["usage"], "ref": "resource:" + rid}
         if spec["name"]:
             ref["name"] = spec["name"]
         bound.append(ref)
-        bindings.append(dict(ref, file=str(path) if path else None, sha256=checksum))
+        bindings.append(dict(ref, file=str(path) if path else None, sha256=checksum, **({"media_kind": kind} if kind != "image" else {})))
     if ordinary:
         for aid, images in by_asset.items():
             if aid in lineage and not any(r["ref"] == "resource:" + img["resource_id"] for img in images for r in bound):
@@ -340,8 +343,11 @@ def prepare_quotes(directory, project, episode, state, plan, force):
             prepared[key] = entry
         if not prepared:
             continue
+        kinds = [[ref.get("media_kind", "image") for ref in entry["bindings"]["references"]]
+                 for entry in prepared.values()]
+        specs = novel.validate_models(directory, team, [entry["generation"] for entry in prepared.values()], kinds)
         expected, expected_keys = bind_batch(directory, canvas, team, prepared, shots, registry, state)
-        observed, amounts, balance = novel.verified_quote(directory, canvas, team, expected, expected_keys)
+        observed, amounts, balance = novel.verified_quote(directory, canvas, team, expected, expected_keys, specs=specs)
         novel.save_quote(directory, state, prepared, observed, amounts, balance)
         for key, entry in prepared.items():
             quotes[key] = {f: entry[f] for f in ("node_id", "quote_credits", "quoted_at", "receipt")}

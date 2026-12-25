@@ -12,7 +12,7 @@ from shortdrama.core import continuity
 from shortdrama.core import production as media
 from shortdrama.core import workflow as core
 from shortdrama.media import dialogue_audit as dialogue
-from shortdrama.media import finecut, scene_audit, shot_edits, visual_audit
+from shortdrama.media import conform, finecut, mastering, scene_audit, shot_edits, visual_audit
 from shortdrama.media import shot_previs as previs
 from shortdrama.orchestration import episode_handoff as handoffs
 from shortdrama.orchestration import intake, migration, policy, progress, recovery, review_queue
@@ -21,7 +21,7 @@ from shortdrama.orchestration.pipeline_cli import parser_for_pipeline
 from shortdrama.orchestration.scheduling import (
     ACTIVE, build_plan, dependencies as dependencies, fingerprint, matches_frame as matches_frame,
 )
-from shortdrama.platform import canvas_assets, canvas_video, image_jobs, novel_batch
+from shortdrama.platform import canvas_assets, canvas_ledger, canvas_video, dreamina_canvas, image_jobs, novel_batch
 
 Error = core.WorkflowError
 
@@ -241,8 +241,10 @@ def dispatch(directory, project, episode, state, limit, *, prepare_nodes=True):
 
 
 def recover(directory, project, state, keys=None):
-    items, errors = [], []
+    items, errors = dreamina_canvas.recover_batches(directory, state, keys)
     for key, record in state["operations"].items():
+        if record.get("canvas_batch"):
+            continue
         if keys is not None and key not in keys:
             continue
         if (record.get("phase") == "downloaded" and record.get("visual_audit", {}).get("status") == "pending"
@@ -283,6 +285,16 @@ def audit_final_pictures(directory, state, ep, info, flow, *, historical=False):
             return None  # Historical master imports without a production sheet.
         core.validate_inputs(core.read_json(directory / "project.json"), sheet, ep)
 
+    candidate = state.get("master_candidates", {}).get(ep, {}).get(info["sha256"])
+    if candidate:
+        if flow:
+            editor = flow["accepted"].get("film-editor", {})
+            if (flow.get("delivery", {}).get("manifest_sha256") != candidate["base_manifest_sha256"]
+                    or editor.get("details", {}).get("video_sha256") != info["sha256"]
+                    or candidate["files"]["timeline.json"] not in editor.get("references", [])):
+                raise Error("Lettered edition differs from signed editor handoff")
+        return mastering.audit(directory, sheet, state, candidate, info)
+
     if flow:
         editor = flow["accepted"].get("film-editor", {})
         details = editor.get("details", {})
@@ -310,7 +322,7 @@ def audit_final_pictures(directory, state, ep, info, flow, *, historical=False):
     raise Error("Candidate has no approved picture timeline or exact registered rough-cut package")
 
 
-def final_record(directory, state, episode_id, version, file, note, repair=None):
+def final_record(directory, state, episode_id, version, file, note, repair=None, evidence=None):
     core.identifier(episode_id, "episode")
     core.identifier(version, "version")
     if not note.strip():
@@ -352,6 +364,10 @@ def final_record(directory, state, episode_id, version, file, note, repair=None)
     if flow is not None and accepted.get("dialogue"):
         entry["dialogue"] = {k:accepted["dialogue"][k] for k in ("report","subtitles","scope_ms")}
     history = state.setdefault("finals", {}).setdefault(episode_id, {})
+    if version in history and history[version].get("archive") and history[version]["sha256"] == info["sha256"]:
+        if not final_files_match(directory, history[version]):
+            raise Error("Existing locked archive failed verification")
+        entry["file"] = history[version]["file"]
     if version in history and any(history[version].get(k) != v for k, v in entry.items()):
         raise Error("A different file or decision already occupies this final version")
     entry.update(extract_frame(directory / "media" / "finals" / episode_id / version, file, info["sha256"], entry["last_frame"]))
@@ -359,7 +375,14 @@ def final_record(directory, state, episode_id, version, file, note, repair=None)
         raise Error("Master changed while extracting its final frame")
     history[version] = entry
     project = core.read_json(directory / "project.json")
-    stamp = handoffs.materialize(directory, project, state, episode_id, version, flow=flow, repair=bool(repair))
+    if evidence is not None and (flow or repair):
+        raise Error("Managed handoff must use the accepted quality review")
+    stamp = handoffs.materialize(directory, project, state, episode_id, version, flow=flow,
+                                 repair=bool(repair), evidence=evidence)
+    candidate = state.get("master_candidates", {}).get(episode_id, {}).get(info["sha256"])
+    if candidate:
+        entry["archive"] = mastering.archive(directory, episode_id, version, candidate, entry, stamp)
+        entry["file"] = next(ref["file"] for ref in entry["archive"] if ref["file"].endswith("/video.mp4"))
     old_version = state.get("current_final", {}).get(episode_id)
     if old_version and old_version != version:
         legacy = any(f.get("previous") == episode_id and not f.get("opening_handoff")
@@ -396,6 +419,7 @@ def final_files_match(directory, entry):
         {"file": entry["file"], "sha256": entry["sha256"]},
         {"file": entry["tail"], "sha256": entry["tail_sha256"]},
     ]
+    refs.extend(entry.get("archive", []))
     attachments = entry.get("dialogue", {})
     refs.extend(attachments[k] for k in ("report", "subtitles") if k in attachments)
     for ref in refs:
@@ -462,7 +486,7 @@ def overview(directory, project, state):
         entry = state["finals"][ep][version]
         finals[ep] = dict(entry, verified=final_files_match(directory, entry))
     accounts = {}
-    for key, record in state["operations"].items():
+    for key, record in canvas_ledger.charges(state):
         unit = record.get("generator", "dreamina")
         totals = accounts.setdefault(unit, {"settled": 0, "reserved": 0, "unresolved": []})
         if record.get("actual_credits") is not None:
@@ -1210,6 +1234,8 @@ def main(argv=None):
             final = state.get("finals", {}).get(args.episode, {}).get(version)
             if not final:
                 raise Error("No pinned final for " + args.episode)
+            if final.get("archive") and not final_files_match(directory, final):
+                raise Error("Pinned master archive differs from its recorded attachments")
             info = media.inspect_media(directory / final["file"], "video", decode=True, count_frames=True)
             if (info["sha256"], info["video_frames"]) != (final["sha256"], final["frames"]):
                 raise Error("Pinned master differs from its recorded file or frame count")
@@ -1323,10 +1349,21 @@ def main(argv=None):
                         result = roles.task(directory, project, state, args.episode)
                     else:
                         result = canvas_assets.synchronize(directory, project, state, args.episode, force=True)
+                elif args.command == "conform":
+                    manifest = core.read_json(directory / args.manifest)
+                    episode = conform.import_cut(directory, project, state, args.episode, manifest)
+                    if args.approval_note:
+                        for shot, row in zip(episode["shots"], manifest["cuts"]):
+                            start, end = shot["source_frames"]
+                            review_shot(directory, project, episode, state, shot, "approve",
+                                        args.approval_note, 0, end-start, scene_note=row.get("scene_note"))
+                    result = build_plan(directory, project, episode, state)
                 elif args.command == "prepare":
                     result = prepare(directory, project, args.episode, directory / args.script)
                 elif args.command == "resume":
                     result = recover(directory, project, state)
+                elif args.command == "settle-canvas":
+                    result = canvas_ledger.settle(directory, state, args.batch, directory / args.file, shot=args.shot)
                 elif args.command == "attach-receipt":
                     result = novel_batch.attach_receipt(directory, state, args.batch, core.read_json(directory / args.file))
                 elif args.command == "reconcile-unsent":
@@ -1343,7 +1380,9 @@ def main(argv=None):
                     if prior != stamp:
                         core.write_state(directory,state)
                 elif args.command == "pin-final":
-                    result = final_record(directory, state, args.episode, args.version, directory / args.file, args.note, args.repair)
+                    evidence = core.read_json(directory / args.evidence) if args.evidence else None
+                    result = final_record(directory, state, args.episode, args.version, directory / args.file,
+                                          args.note, args.repair, evidence)
                 else:
                     project, episode = core.load_inputs(directory, args.episode)
                     if args.command == "sync-video-nodes":
@@ -1388,8 +1427,17 @@ def main(argv=None):
                             _, rough = finecut.sources(episode, state, base, directory)
                             size = "{width}x{height}".format(**rough["video"])
                         result = assemble(directory, project, episode, state, size or "720x1280")
+                        if args.source_master and (not args.cards or args.timeline):
+                            raise Error("--source-master requires --cards without --timeline")
+                        delivery = result
                         if args.timeline:
-                            result, _ = finecut.render(directory, project, episode, state, result, edit)
+                            result, _ = finecut.render(directory, project, episode, state, delivery, edit)
+                        if args.cards:
+                            result = mastering.render(directory, episode, state, delivery, args.cards,
+                                                      base=result if args.timeline else None,
+                                                      source=args.source_master or (None if args.timeline else
+                                                          episode.get("local_master", {}).get("file")),
+                                                      style=args.dialogue_style)
         if ((args.command == "role-submit" and args.role == "film-editor") or
                 (args.command == "role-run" and result.get("role") == "film-editor" and result.get("record"))):
             stamp = ensure_dialogue_audit(directory, args.episode, args.repair)

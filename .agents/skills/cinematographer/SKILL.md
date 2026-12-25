@@ -11,9 +11,17 @@ description: 把 shortdrama 导演台本和定稿视觉资产落实为项目镜�
 
 读已验收剧本、导演台本、美术资源和计划帧数。检查谁处于画面前后层、从何处进出，以及哪些镜头确实依赖前镜实片。[分镜方法](../../../docs/guides/短剧分镜方法论.md)
 
-即梦项目从工单的 `canvas_assets.assets` 按美术版本键查主参考及各视图，`canvas_receipt` 指向本地核验回执。普通多参考镜头填写 `asset_ids`，程序自动绑定各版本主图。需要具体视图或提示词别名时，在 `references` 给出对应文件及 `name`。正式首尾帧分别标 `usage: "firstFrame"`、`"lastFrame"`；帧模式在生成参数中使用端帧，在节点回执保留美术来源。普通参考和端帧按即梦契约分别使用。提交镜头表时程序还会复核资产卡。
+短剧画布项目从工单的 `canvas_assets.assets` 按美术版本键查主参考及各视图，`canvas_receipt` 指向本地核验回执。普通多参考镜头填写 `asset_ids`，程序自动绑定各版本主图。需要具体视图或提示词别名时，在 `references` 给出对应文件及 `name`。正式首尾帧分别标 `usage: "firstFrame"`、`"lastFrame"`；帧模式在生成参数中使用端帧，在节点回执保留美术来源。普通参考和端帧按即梦契约分别使用。提交镜头表时程序还会复核资产卡。
 
 每镜列明定稿空景版本，按[自动视觉检查](../../../docs/workflow/workflow-execution-spec.md#自动视觉检查与空景接续)和[空景与运镜复核](../../../docs/workflow/ai-short-drama-workflow.md#空景与运镜复核)写清运镜意图、大景别硬切策略、固定建筑方位与边缘进出次序，需要时给出背景、主体、道具、落脚区域。每个端帧都从对应机位定稿核对，上一镜错误的背景不能沿用。
+
+## 渠道与送拍参数
+
+先按工单核对画布和空间，再按[双平台操作指南](../../../docs/guides/即梦双平台制作与交付.md#模型和素材)核查模型、时长、分辨率、比例和各类素材上限。剪入秒数填 `planned_edit_seconds`，生成秒数填 `video_request.duration`。项目默认值只用于策划。
+
+- 全能画布用 `model`（如 `seedance_2.6_flash`）和 `mode`。单镜执行器的参考图按输入顺序绑定。首尾帧用 `first_last_frame`，多参考用 `m2v`，不要把中间帧塞进首尾帧槽。按需在 `video_request` 填 `camera_motion` 有序数组、`style`，以及二选一的 `palette_id`、`palette_preset`。
+- 短剧画布用 `modelId`（如 `Seedance_2.6_flash`）。`firstFrame` 在前，`lastFrame` 可选且在后。普通 `reference` 单独使用，核对每项实际绑定的 `resource:<十进制ID>`。不要复制全能画布的预设字段。
+- 比对参考顺序、来源节点实际选图、`toolSelections` 与授权镜头。网页换图或同价改配置也须暂停该镜。报价、确认、提交和受理分别留证，交总导演恢复时附原任务身份，不附临时令牌。
 
 ## 连续镜组与共用场基准
 

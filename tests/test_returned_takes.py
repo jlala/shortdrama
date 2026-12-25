@@ -61,6 +61,7 @@ class ReturnedTakeTests(CanvasFixture):
             return args[args.index(name)+1]
         command = " ".join(args[:2])
         if args[0] == "query-result":
+            self.assertIn("--no-canvas", args)
             self.assertNotIn("--out", args)
             self.bill_queries += 1
             return {"context":{"command":"query-result","teamId":"0","projectId":None},"status":"success",

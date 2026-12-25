@@ -146,6 +146,38 @@ class RoleFlowTests(unittest.TestCase):
         self.assertEqual(self.submit("director", direction)["details"]["av_script"], ref)
         self.assertEqual(md.read_text(), text)
 
+    def test_av_script_long_take_warnings_for_seedance_26_flash(self):
+        from shortdrama.orchestration import av_script
+        script = "## [1] 方丈\n分镜节拍：1 议事\n甲：好。\n"
+        project = dict(self.project, default_video_model="Seedance_2.6_flash")
+        risky = {
+            "scenes": [{
+                "scene": 1,
+                "purpose": "test",
+                "blocking": " indoor",
+                "sound": "calm",
+                "handoff": "next",
+                "av_beats": [{
+                    "weight": 1,
+                    "picture": "香烟渐细，换上袈裟后给度牒特写。",
+                    "sound": "停半拍",
+                    "dialogue": [3],
+                }],
+            }]
+        }
+        md, details = av_script.render(project, "E01", script, risky)
+        warnings = "\n".join(details.get("long_take_warnings", []))
+        self.assertIn("香烟渐细", warnings)
+        self.assertIn("停半拍", warnings)
+        self.assertIn("汉字特写", warnings)
+        self.assertIn("换装", warnings)
+        self.assertIn("Seedance_2.6_flash", md)
+        clean = copy.deepcopy(risky)
+        clean["scenes"][0]["av_beats"][0]["picture"] = "绝不变暗，硬切新首帧换上袈裟，度牒特写改用本地静态图（0 积分）。"
+        clean["scenes"][0]["av_beats"][0]["sound"] = "入画即开口，无长停顿"
+        _, clean_details = av_script.render(project, "E01", script, clean)
+        self.assertNotIn("long_take_warnings", clean_details)
+
     def test_av_export_is_local_and_legacy_receipt_remains_valid(self):
         self.submit("screenwriter", self.script)
         for change, error in (({"weight": 0}, "weight"), ({"sound": " "}, "sound"),
